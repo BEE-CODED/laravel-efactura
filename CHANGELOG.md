@@ -6,7 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Entries start at 4.0.0. To
 upgrade from 2.x, follow the v3.1.1 README first.
 
-## [Unreleased]
+## [4.2.0] - 2026-12-01
+
+### Upgrading from 4.1.0
+
+Apply migrations `000012`–`000015` before starting workers on 4.2.0. They add upload
+preparation ownership, operator outcome identity, the XML and ZIP disk fields, and evidence
+for replaced or disputed filings. Existing rows keep their upload states and retry dates.
+Installations with the pipeline disabled keep their existing token-only migration set.
+
+Workers and web servers need access to the private disks used for e-Factura objects. New
+uploads and response ZIPs record their disk and object key separately. For older path-only
+rows, keep `efactura.storage.disk` pointing to the disk that holds those files. Keep the
+XML and ZIPs referenced by filing evidence or your application's decision audit.
 
 ### Added
 
@@ -36,9 +48,15 @@ upgrade from 2.x, follow the v3.1.1 README first.
   the next recovery, including when Redis uses a long reservation such as 1,020 seconds. Five
   interrupted preparations abandon the upload. A worker lost after claiming transmission still
   requires reconciliation. Immediate jobs and inline uploads use the same preparation claim.
-- Run the new pipeline migration 000012 before starting the new code. Its nullable ownership
-  columns preserve existing upload states and retry dates. Token-only installations keep their
-  existing migration set. The optional 4.1 timestamp lease still checks the exact reserved time.
+- The optional 4.1 timestamp lease still checks the exact reserved time.
+- The bundled MCP server reports version 4.2.0.
+
+### Fixed
+
+- A fifth consecutive refusal parks a filing only if the same failure count is still current.
+  A delayed failure notice goes out only for the outcome that recorded it.
+- A manual status, archive or reconciliation operation accepts the same numeric identifiers
+  as a scheduled job, including `0`. Held filings are excluded from the awaiting-response scope.
 
 ## [4.1.0] - 2026-11-19
 
@@ -895,5 +913,6 @@ Follow the steps in order. Each step names the section that has the details.
   the host's default disk, a blank prefix mounted the OAuth routes at the site root, a `null` redirect
   reported a stored authorization as failed, and a blank retry count turned lookup retries off.
 
+[4.2.0]: https://github.com/BEE-CODED/laravel-efactura/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/BEE-CODED/laravel-efactura/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/BEE-CODED/laravel-efactura/compare/v3.1.1...v4.0.0

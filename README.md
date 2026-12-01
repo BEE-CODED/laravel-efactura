@@ -2,9 +2,10 @@
 
 A Laravel package that wraps [bee-coded/laravel-efactura-sdk](https://packagist.org/packages/bee-coded/laravel-efactura-sdk) to provide token storage, job scheduling, and easy model integration for Romanian e-Factura (ANAF SPV) compliance.
 
-## Upgrading to v4.0
+## Upgrading to v4.2
 
-Work through `## [4.0.0]` in [CHANGELOG.md](CHANGELOG.md).
+Follow the [4.2.0 upgrade notes](CHANGELOG.md#420---2026-12-01) for migrations and private storage.
+From 3.1.1, follow the [4.0.0 upgrade notes](CHANGELOG.md#400---2026-11-18) first.
 
 From 2.x, follow the v3.1.1 README first.
 
@@ -952,16 +953,13 @@ php artisan queue:work efactura-redis --queue=efactura   # with both set
   can hold a lease, a retry or a status read back by up to an hour, and can make `SweepStaleUploads`
   park an upload that is still being sent (a false `InvoiceFailed`); ANAF's answer is still recorded
   through the `indeterminate` arm. `app.timezone = UTC` avoids both.
-- **A re-queued failed upload keeps its old XML file.** Queueing a failed upload again leaves
-  `xml_path` naming the failed attempt's file until the next attempt is claimed, which stores a new
-  file and leaves the old one on the disk. The row cannot tell whether ANAF received that file (an
-  ANAF refusal) or the SDK refused it before sending, so the package does not delete it. Re-queueing
-  it, and `efactura:reconcile --filed`/`--not-filed`, can also release the live response
-  reference. Retain private objects referenced by filing evidence or your application’s
-  decision audit. Read new objects using the recorded `xml_disk` or `response_disk` and
-  object key. Older path-only rows use `efactura.storage.disk`, which must continue to
-  resolve to their historical storage. Workers and web servers need access to that private
-  shared storage.
+- **A re-queued failed upload preserves its recorded evidence.** Re-queueing clears the current
+  attempt's file references and retains the old ones in filing history when there was evidence to
+  preserve. Reconciliation can also retain earlier XML and ZIP references. Keep private objects
+  referenced by filing history or your application's decision audit. Read new objects using the
+  recorded `xml_disk` or `response_disk` and object key. Older path-only rows use
+  `efactura.storage.disk`, which must continue to resolve to their historical storage. Workers
+  and web servers need access to that private shared storage.
 
 ## Artisan Commands
 
