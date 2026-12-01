@@ -13,6 +13,7 @@ use BeeCoded\EFactura\Enums\FailureReason;
 use BeeCoded\EFactura\Enums\UploadStatus;
 use BeeCoded\EFactura\Events\InvoiceUploaded;
 use BeeCoded\EFactura\Exceptions\DuplicateUploadException;
+use BeeCoded\EFactura\Jobs\ProcessSingleUpload;
 use BeeCoded\EFactura\Models\EfacturaToken;
 use BeeCoded\EFactura\Models\EfacturaUpload;
 use BeeCoded\EFactura\Services\DownloadService;
@@ -20,9 +21,12 @@ use BeeCoded\EFactura\Services\TokenService;
 use BeeCoded\EFactura\Services\UploadService;
 use BeeCoded\EFactura\Tests\Fixtures\TestInvoice;
 use BeeCoded\EFacturaSdk\Services\RateLimiter;
+use Illuminate\Queue\TimeoutExceededException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
 
 /**
  * The human resolution path for indeterminate uploads.
@@ -459,4 +463,103 @@ describe('the ANAF index given when resolving as filed', function () {
         expect($upload->fresh()->status)->toBe(UploadStatus::Processing)
             ->and($upload->fresh()->upload_index)->toBe('12345');
     });
+});
+
+it('accepts duplicate-filing risk once against the reviewed no-index attempt, and old consent cannot resolve its successor', function () {
+    config(['efactura-sdk.http.retry_times' => 1, 'efactura-sdk.rate_limits.enabled' => false]);
+    Storage::fake('local');
+    Http::fake([
+        '*/upload*' => Http::response('ANAF gave no definitive answer', 500),
+    ]);
+    $invoice = TestInvoice::create(['number' => 'INV-REVIEW-1', 'cui' => $this->token->cui, 'total' => 100]);
+    $upload = $this->uploadService->queueUpload($invoice);
+    ProcessSingleUpload::dispatchSync($upload);
+    $first = $upload->fresh();
+    expect($first->status)->toBe(UploadStatus::Failed)
+        ->and($first->failure_reason)->toBe(FailureReason::Indeterminate);
+    $attempt = $first->parkedAttemptId();
+    expect($attempt)->toBeString()->and($first->upload_index)->toBeNull()->and($first->xml_path)->not->toBeNull();
+
+    expect($this->uploadService->acceptIndeterminateResend($first, $attempt))->toBeTrue();
+    $pending = $upload->fresh();
+    expect($pending->status)->toBe(UploadStatus::Pending)->and(implode(' ', $pending->errors))->toContain('unknown')
+        ->and($this->uploadService->acceptIndeterminateResend($first, $attempt))->toBeFalse();
+    Storage::disk('local')->assertExists($first->xml_path);
+    Http::assertSentCount(1);
+
+    ProcessSingleUpload::dispatchSync($pending);
+    $second = $upload->fresh();
+    expect($second->status)->toBe(UploadStatus::Failed)->and($second->parkedAttemptId())->not->toBe($attempt)
+        ->and($this->uploadService->acceptIndeterminateResend($first, $attempt))->toBeFalse()
+        ->and($this->uploadService->resolveParkedAsFiled($first, $attempt, '5001'))->toBeFalse()
+        ->and($upload->fresh()->parkedAttemptId())->toBe($second->parkedAttemptId());
+    Http::assertSentCount(2);
+});
+
+it('links a legacy parked row once, then protects the known filing if ANAF parks that same index again', function () {
+    config(['efactura-sdk.rate_limits.enabled' => false]);
+    $upload = makeIndeterminateUpload();
+    // A migrated upload can already carry a numeric ANAF reference with no recorded provenance.
+    $upload->update(['upload_index' => '5001']);
+    $attempt = $upload->parkedAttemptId();
+    expect($attempt)->toBeString()->and($upload->canAcceptIndeterminateResend())->toBeTrue();
+    expect($this->uploadService->resolveParkedAsFiled($upload, $attempt, '5002'))->toBeTrue()
+        ->and($this->uploadService->resolveParkedAsFiled($upload, $attempt, '5002'))->toBeFalse();
+    Http::fake(['*/stareMesaj*' => anafStatus('nok')]);
+    app(DownloadService::class)->checkAllStatuses($this->token);
+    $parked = $upload->fresh();
+    expect($parked->parkedAttemptId())->toBeString()->not->toBe($attempt)
+        ->and($parked->canAcceptIndeterminateResend())->toBeFalse()
+        ->and($this->uploadService->acceptIndeterminateResend($parked, $parked->parkedAttemptId()))->toBeFalse()
+        ->and($this->uploadService->resolveParkedAsFiled($parked, $attempt, '5003'))->toBeFalse()
+        ->and($upload->fresh()->upload_index)->toBe('5002')
+        ->and(DB::table('efactura_filing_references')->where('upload_id', $upload->id)
+            ->where('upload_index', '5001')->where('kind', 'receipt')->exists())->toBeFalse()
+        ->and(DB::table('efactura_filing_references')->where('upload_id', $upload->id)
+            ->where('upload_index', '5001')->exists())->toBeTrue();
+});
+
+it('rejects a reviewed resend when a late definitive upload result has already arrived', function () {
+    config(['efactura-sdk.rate_limits.enabled' => false]);
+    Storage::fake('local');
+    $invoice = TestInvoice::create(['number' => 'INV-ACK-2', 'cui' => $this->token->cui, 'total' => 100]);
+    $upload = $this->uploadService->queueUpload($invoice);
+    $job = new ProcessSingleUpload($upload);
+    $reviewed = null;
+    Http::fake(['*/upload*' => function () use ($job, $upload, &$reviewed) {
+        $job->failed(new TimeoutExceededException('Awaiting ANAF'));
+        $reviewed = $upload->fresh()->parkedAttemptId();
+
+        return Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '7001']);
+    }]);
+
+    app()->call([$job, 'handle']);
+    $acknowledged = $upload->fresh();
+    expect($reviewed)->toBeString()
+        ->and($acknowledged->status)->toBe(UploadStatus::Processing)
+        ->and($acknowledged->upload_index)->toBe('7001')
+        ->and($acknowledged->upload_index_origin)->toBe('receipt')
+        ->and($this->uploadService->acceptIndeterminateResend($acknowledged, $reviewed))->toBeFalse()
+        ->and($upload->fresh()->status)->toBe(UploadStatus::Processing);
+    Http::assertSentCount(1);
+});
+
+it('can accept the risk under an uncertain index and retains that original index in the decision note', function () {
+    config(['efactura-sdk.rate_limits.enabled' => false]);
+    Storage::fake('local');
+    Http::fake([
+        '*/upload*' => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '7002']),
+        '*/stareMesaj*' => anafStatus('nok'),
+    ]);
+    $invoice = TestInvoice::create(['number' => 'INV-ACK-3', 'cui' => $this->token->cui, 'total' => 100]);
+    $upload = $this->uploadService->queueUpload($invoice);
+    ProcessSingleUpload::dispatchSync($upload);
+    app(DownloadService::class)->checkAllStatuses($this->token);
+    $parked = $upload->fresh();
+    expect($parked->canAcceptIndeterminateResend())->toBeTrue()
+        ->and($this->uploadService->acceptIndeterminateResend($parked, $parked->parkedAttemptId()))->toBeTrue();
+    $pending = $upload->fresh();
+    expect($pending->status)->toBe(UploadStatus::Pending)->and($pending->upload_index)->toBeNull()
+        ->and(implode(' ', $pending->errors))->toContain('7002', 'unknown');
+    Http::assertSentCount(2);
 });

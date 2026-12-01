@@ -20,6 +20,8 @@ trait HasEfacturaUpload
 {
     /**
      * Get the e-factura upload record for this model.
+     *
+     * @return MorphOne<EfacturaUpload, $this>
      */
     public function efacturaUpload(): MorphOne
     {
@@ -172,13 +174,14 @@ trait HasEfacturaUpload
     }
 
     /**
-     * Scope: Models awaiting response download (completed, no response file yet, and within
+     * Scope: Models awaiting response download (completed, undisputed, no response file yet, and within
      * the 60 days ANAF keeps the archive, so DownloadResponses will fetch it).
      */
     public function scopeEfacturaAwaitingResponse(Builder $query): Builder
     {
         return $query->whereHas('efacturaUpload', fn ($q) => $q
             ->where('status', UploadStatus::Completed)
+            ->whereNull('conflicting_upload_index')
             ->whereNotNull('download_id')
             ->whereNull('response_path')
             ->where('processed_at', '>=', now()->subSeconds(60 * 86400)));

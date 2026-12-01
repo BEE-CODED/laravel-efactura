@@ -39,24 +39,13 @@ From 2.x, follow the v3.1.1 README first.
   `$schedule->job(new SweepStaleUploads, connection: 'sync')->everyFifteenMinutes()` (it parks an
   upload a killed `--sync` run left `uploading`, so `efactura:reconcile` lists it),
   `php artisan efactura:status` every ten minutes and, if you receive invoices or sync messages,
-  `php artisan efactura:sync` hourly. A document whose preparation kills the process (memory
-  exhaustion, `SIGKILL`) is not counted under `--sync`: every run dies at it, and the uploads after
-  it (that company's and the later companies') are not sent until it is corrected or deleted
-- The queue connection's `retry_after` must be greater than the jobs' 120-second timeout (for
-  example 180). Laravel's default of 90 hands a running job to a second worker. Keep `retry_after`
-  plus the time a job can wait in the queue under about 240 seconds: a worker killed while it
-  prepares a document is counted only when the queue redelivers its job before the 300-second
-  dispatch lease ends and the next `ProcessPendingUploads` run leases the upload again. Past 300
-  seconds in the queue, an upload job finds its upload leased again by a later dispatch and does
-  nothing, so behind a queue that keeps waiting that long no upload is sent: give the package's
-  jobs their own queue (`EFACTURA_QUEUE`). If your default connection's `retry_after` is larger
-  (for example 1020 for long-running jobs of your own), set `EFACTURA_QUEUE_CONNECTION` to a
-  connection whose `retry_after` is about 180 (available from 4.1.0): every job the package
-  dispatches then goes on that connection, and your own jobs keep the default one. A job's
-  reservation time comes from the connection whose worker takes it, and two connections on the same
-  Redis database or jobs table share a queue of the same name. So give the package jobs a queue no
-  worker of another connection reads (`EFACTURA_QUEUE`, for example `efactura`), and run only
-  workers of the package's connection on it.
+  `php artisan efactura:sync` hourly. A process that dies during inline preparation is recovered by the next run once its
+  preparation deadline expires. Other due documents can proceed.
+- The queue connection's reservation time (`retry_after` on Redis and database queues) must exceed
+  the jobs' 120-second timeout. The app can keep a longer reservation for its own jobs. Started
+  upload preparations recover from the database, including when Redis still holds the old job.
+  If that connection has a shorter reservation, assign the package jobs to a suitable connection
+  with `EFACTURA_QUEUE_CONNECTION`. Use a queue name that workers of other connections do not consume.
 
 ## Installation
 
@@ -315,6 +304,13 @@ A model has one upload row, so queueing it again depends on that row's state:
 
 A failed upload that another worker keeps changing while you queue it again also throws
 `DuplicateUploadException` ("kept changing"): queue it again.
+
+When queueing inside a repeatable-read transaction, another request can create the upload after
+your snapshot begins. If the new row needs a grant transfer or a retry after a definitive failure,
+the package can raise SQLSTATE `40001` so Laravel can retry the **whole transaction** with the
+issuer grants locked first. Use `DB::transaction($callback, attempts: 3)` when the callback can
+be replayed. A caller using one attempt receives the retryable exception and the winning upload
+keeps its existing settings.
 
 ### Queue a Credit Note for Upload
 
@@ -845,12 +841,13 @@ retry schedule:
   \+ `EFACTURA_TIMEOUT` (the refresh) + (`EFACTURA_RETRY_TIMES` − 1) × (10 s connect +
   `EFACTURA_RETRY_DELAY`) + `EFACTURA_TIMEOUT` (the upload). Past 120 s a stopped worker leaves the
   upload indeterminate, so stay within it, or raise the job timeout and your queue's `retry_after`
-  (see [Requirements](#requirements) for both of its bounds).
-- `ProcessPendingUploads` leases each due upload for 300 seconds (its `next_poll_at`) before it
-  queues the job, and the job works the upload only while it still holds that lease: a second
-  dispatcher does not queue it again, and a job whose lease the upload no longer holds (another
-  dispatch leased it again) does nothing. A job that never runs hands the upload back when the
-  lease ends.
+  (see [Requirements](#requirements)).
+- `ProcessPendingUploads` reserves each due row for dispatch. If no worker has started it after 300
+  seconds, another copy can be queued with the same dispatch identity. Either copy can start
+  preparation. Only the worker that claims the row can put its document on the wire.
+- A worker gets a 180-second preparation deadline starting at pickup. The next eligible batch
+  or sweep counts an expired preparation once and releases the row for its normal transient retry.
+  Five such losses end the upload as `failed` / `abandoned`. Waiting in the queue spends no attempts.
 - Every outcome that is not final writes when the upload is due again (`next_poll_at`), and the
   first `ProcessPendingUploads` run after that queues a new job. While it waits, the upload is
   `pending`, `xml_path` is null and that attempt's XML file is deleted (nothing was sent):
@@ -869,17 +866,10 @@ retry schedule:
     re-authorises.
 - Nothing re-drives a failed upload. A `pending` upload with a `failure_reason` is one waiting for
   its retry.
-- If the job throws or times out (`TimeoutExceededException`), `failed()` parks an upload still in
-  `uploading` under the job's lease as `Failed` / `indeterminate` for reconciliation — it is never returned to `pending`,
-  since the job may have stopped after the POST reached ANAF. A `pending` upload counts one
-  `transient` attempt. When the queue gives up on a redelivered copy (`MaxAttemptsExceededException`),
-  the first run's worker died: its `uploading` upload is parked by `SweepStaleUploads` (after 30
-  minutes), and a `pending` one still holding the job's lease counts one `transient` attempt, so a
-  document whose preparation kills the worker every time ends `abandoned` after 5 tries. That
-  holds only while the copy is redelivered within the 300-second lease (see the `retry_after`
-  requirement); a copy redelivered after the upload was leased again counts nothing, and the
-  document is then tried, and kills a worker, every few minutes. A copy of a run that recorded an
-  outcome changes nothing.
+- If the owning job throws or times out, a started preparation counts one transient attempt.
+  After the transmission claim, a timeout parks the row as `failed` / `indeterminate`. A hard-killed
+  worker may already have sent the invoice. `SweepStaleUploads` parks its stranded `uploading` row
+  after 30 minutes. Check SPV before resolving it. A redelivered job cannot overwrite another worker's outcome.
 - While `enabled` or `features.upload_invoices` is off, the job does nothing and the upload keeps
   its state.
 
@@ -902,7 +892,7 @@ php artisan queue:work --queue=efactura
 scheduled batch jobs, the per-company jobs they dispatch, `ProcessSingleUpload` and
 `CheckSingleUploadStatus`. A null or blank value keeps the app's default connection. A
 `connection:` you pass to `$schedule->job()` and a `dispatchSync()` still win. Set it when your
-default connection's `retry_after` does not fit the package jobs (see
+default connection's `retry_after` is too short for the package's 120-second jobs (see
 [Requirements](#requirements)): define a connection with `retry_after` about 180, for example a copy
 of your `redis` connection, set `EFACTURA_QUEUE_CONNECTION` to its name and run a worker on it:
 
@@ -939,10 +929,7 @@ php artisan queue:work efactura-redis --queue=efactura   # with both set
 - **Message sync capacity.** Every `SyncMessages` run lists one CUI's last 60 days from page 1 and
   has the job's 120-second timeout for all its pages. At roughly 2–3 seconds a page (one ANAF call
   and 500 row writes) that is about 40 pages, some 20,000 messages in 60 days. A CUI with more times
-  out every run and its later pages are never synced. The timeout is not raised, because your queue
-  connection's `retry_after` must stay above it and, with the time a job waits in the queue, under
-  about 240 seconds (see [Requirements](#requirements)). If your default connection's `retry_after`
-  is larger, set `EFACTURA_QUEUE_CONNECTION` to a connection whose `retry_after` is about 180.
+  out every run and its later pages are never synced. Keep the queue reservation above the job timeout.
 - **Read batch capacity.** A status or download run reads at most 500 rows per company and starts no
   new read after 90 seconds; the rest lead the next run. One slow read can still run past the job's
   120-second timeout.
@@ -969,8 +956,12 @@ php artisan queue:work efactura-redis --queue=efactura   # with both set
   `xml_path` naming the failed attempt's file until the next attempt is claimed, which stores a new
   file and leaves the old one on the disk. The row cannot tell whether ANAF received that file (an
   ANAF refusal) or the SDK refused it before sending, so the package does not delete it. Re-queueing
-  it, and `efactura:reconcile --filed`/`--not-filed`, also clear `response_path`; ANAF's response
-  archive stays on the disk, named by no row. Clean these up with your own retention if they matter.
+  it, and `efactura:reconcile --filed`/`--not-filed`, can also release the live response
+  reference. Retain private objects referenced by filing evidence or your application’s
+  decision audit. Read new objects using the recorded `xml_disk` or `response_disk` and
+  object key. Older path-only rows use `efactura.storage.disk`, which must continue to
+  resolve to their historical storage. Workers and web servers need access to that private
+  shared storage.
 
 ## Artisan Commands
 
@@ -1027,6 +1018,7 @@ Listen to these events for custom logic:
 |-------|------------|---------|
 | `TokenStored` | OAuth callback stores new token | `EfacturaToken $token` |
 | `TokenRefreshed` | Token auto-refreshed | `EfacturaToken $token` |
+| `FilingAttributionChanged` | An ANAF reference became disputed or a late receipt supplied another reference for this upload. Reload the upload to display its current references and filing status. | `EfacturaUpload $upload` |
 | `InvoiceUploaded` | Invoice successfully uploaded, or resolved as filed with `efactura:reconcile --filed` | `EfacturaUpload $upload` |
 | `InvoiceProcessed` | The response archive of a `Completed` upload is stored (a rejected or parked upload's archive is stored without an event). Status `Completed` already means filed at ANAF; this event means only that the archive is stored. Check `$upload->response_verification` — a `mismatch` archive is kept and still fires this | `EfacturaUpload $upload` |
 | `InvoiceFailed` | Upload or processing failed **terminally**; for an `indeterminate` upload, ANAF's late answer can still follow with `InvoiceUploaded` | `EfacturaUpload $upload`, `array $errors` |
@@ -1079,7 +1071,7 @@ class HandleFailedInvoice
 
 ## Database Schema
 
-The package creates three tables (only `efactura_tokens` when `pipeline_tables` is false):
+With the pipeline enabled, the package creates the four tables below. With `pipeline_tables` disabled, it creates only `efactura_tokens`.
 
 ### `efactura_tokens`
 Stores OAuth tokens per CUI.
@@ -1107,9 +1099,9 @@ pipeline stopped. `rate_limited` and `transient` mark a `pending` upload that is
 waiting for its retry.
 
 `next_poll_at` (v4.0) is when the upload is next due (null = now), one phase at a time:
-- `pending`: when its next send try is due (a retry's wait, or the 300-second dispatch lease).
+- `pending`: when to retry, republish an unstarted dispatch, or recover an expired preparation.
 - `uploading`: the dispatch lease of the job sending it (null for a run without one); that job's
-  `failed()` parks only the upload it holds.
+  failure callback is gated by its persisted preparation owner.
 - `processing`: when the next status read is due. Each read sets it from the SDK's `PollSchedule`
   (1, 5, 15, then 60 minutes as the upload ages), less a minute so the read is due on the scheduled
   run it aims at, but never under 60 seconds (the 1-minute step stays 1 minute).
@@ -1125,6 +1117,9 @@ ANAF last refused one while the response was missing, cleared when a later try s
 `errors` keeps each refusal's text. `response_verification` (v4.0) says how the stored
 response archive was checked: `verified`, `limits_only` or `mismatch` (see the `ResponseVerification`
 enum).
+
+### `efactura_filing_references`
+Preserves evidence for replaced, operator-reviewed or disputed filings. An ordinary ANAF receipt stays on the current upload row. Each retained entry identifies the original issuer and upload and can carry the private XML or ZIP location.
 
 ### `efactura_messages`
 Stores synced messages from ANAF (sent, received, errors). A listed message without a usable id is
@@ -1246,8 +1241,51 @@ with a failure code, changing nothing. From code, `UploadService::resolveIndeter
 throws `InvalidArgumentException` for such an index, and returns `false` when the upload is not
 awaiting reconciliation.
 
+Applications that collect an operator decision can use the upload's `parkedAttemptId()` to
+bind confirmation to the exact outcome the operator reviewed. Store the operator, decision,
+upload index, XML path, response path and that identifier in your audit record. Use a transaction
+for the audit record and the resolution.
+
+- Call `UploadService::resolveParkedAsFiled($upload, $attemptId, $index)` when the operator
+  verified the invoice and its index. The upload returns to status checks.
+- Call `UploadService::acceptIndeterminateResend($upload, $attemptId)` only when an authorized
+  operator explicitly accepted possible duplicate filing. The row returns to the ordinary
+  pending queue with a note that ANAF receipt remains unknown. Evidence files stay on storage.
+- Both operations return false for a stale decision. If the confirmed filed index later yields
+  an indeterminate status, the operator can still link a verified index. Risk-only resend is
+  unavailable on that row. The existing confirmed-absence operation keeps its SPV verification rule.
+
 Schedule `SweepStaleUploads` so rows stranded by a hard worker death are surfaced rather than sitting
 in `uploading` forever. Listen for `InvoiceFailed` to be alerted when one appears.
+
+### When ANAF returns a reference already claimed by another filing
+
+Run `php artisan efactura:reconcile` to list affected uploads. A duplicate typed by an
+operator is refused. When ANAF itself returns the same upload index for two invoices under
+one issuing company, the wrapper holds the implicated filings. The same index under a
+different issuer is independent. A held row may already have a saved verdict or a response
+ZIP. Keep those records visible as previously attributed evidence and flag the dispute.
+
+Finance should check both invoices in the issuing company’s SPV records. Compare the
+issuer, invoice series and number, buyer and payable, then record the verified upload
+references and any download identifiers. Give authorized support the affected upload IDs,
+the original issuing CUI, the disputed index, the findings from SPV and the retained
+evidence. The current upload holds an ordinary ANAF receipt in `upload_index`. Its
+`upload_index_origin` is `receipt` for an ordinary ANAF answer, `linked` for a verified SPV
+reference, or `recovered` for the late ANAF answer that restores a filing after an operator
+reset. A null origin means the source is unknown. Replaced evidence, operator decisions,
+and disputed or superseded receipts are stored in `efactura_filing_references` under their
+original issuer and upload. A historical entry with a blank index can identify retained
+files from a submission that received no usable number. Use each reference’s actual private
+disk and key to retrieve the XML or ZIP. Keep those files private and preserve the original bytes, previous verdicts and
+operator decisions.
+
+Support needs separate authorization for a correction to the specific filings identified in
+SPV. Keep a resolution record of the authorizing person, evidence and verified attribution
+before resuming eligible reads under the original company grant. Leave unresolved attribution
+held. Ordinary reconciliation commands and application resend actions cannot release a
+dispute. Independent filings made through SPV or a raw SDK client remain outside this
+managed upload flow.
 
 ## Logging
 

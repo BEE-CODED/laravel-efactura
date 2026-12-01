@@ -15,6 +15,7 @@ use BeeCoded\EFactura\Enums\FailureReason;
 use BeeCoded\EFactura\Enums\ResponseVerification;
 use BeeCoded\EFactura\Enums\UploadStatus;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
@@ -29,6 +30,12 @@ use Illuminate\Support\Carbon;
  * @property FailureReason|null $failure_reason
  * @property string|null $upload_index
  * @property string|null $download_id
+ * @property string|null $xml_disk
+ * @property string|null $response_disk
+ * @property string|null $transmission_attempt_id
+ * @property string|null $earlier_upload_index
+ * @property string|null $disputed_issuer_cui
+ * @property string|null $conflicting_upload_index
  * @property string|null $xml_path
  * @property string|null $response_path
  * @property array<string, mixed>|null $errors
@@ -51,12 +58,24 @@ use Illuminate\Support\Carbon;
  * @method static Builder|static pending()
  * @method static Builder|static awaitingDispatch()
  * @method static Builder|static processing()
+ *
+ * @property string|null $dispatch_id
+ * @property string|null $preparation_owner
+ * @property string|null $failure_outcome_id
+ * @property string|null $upload_index_origin
+ *
  * @method static Builder|static needsStatusCheck()
  * @method static Builder|static needsResponseDownload()
  * @method static Builder|static forToken(EfacturaToken $token)
  */
 class EfacturaUpload extends Model
 {
+    public const INDEX_RECEIPT = 'receipt';
+
+    public const INDEX_LINKED = 'linked';
+
+    public const INDEX_RECOVERED = 'recovered';
+
     protected $attributes = [
         'is_extern' => false,
         'is_self_billed' => false,
@@ -71,6 +90,8 @@ class EfacturaUpload extends Model
         'failure_reason',
         'upload_index',
         'download_id',
+        'xml_disk',
+        'response_disk',
         'xml_path',
         'response_path',
         'errors',
@@ -133,6 +154,58 @@ class EfacturaUpload extends Model
         return $this->status === UploadStatus::Failed;
     }
 
+    /** Opaque identity of this parked outcome. Pre-4.2 parks keep a distinct legacy identity. */
+    public function parkedAttemptId(): ?string
+    {
+        if (!$this->exists || $this->isFilingHeld() || $this->earlier_upload_index !== null || !$this->isFailed() || $this->failure_reason !== FailureReason::Indeterminate) {
+            return null;
+        }
+
+        return $this->failure_outcome_id ?? 'legacy-'.$this->getKey();
+    }
+
+    /** The receipt shown to the operator, including one disputed by another invoice. */
+    public function observedUploadIndex(): ?string
+    {
+        return $this->upload_index ?? $this->conflicting_upload_index;
+    }
+
+    public function canAcceptIndeterminateResend(): bool
+    {
+        return $this->parkedAttemptId() !== null && in_array($this->upload_index_origin, [null, self::INDEX_RECEIPT], true);
+    }
+
+    /** Whether ANAF supplied the current number for this transmission. */
+    public function hasCurrentReceipt(): bool
+    {
+        return $this->upload_index !== null && in_array($this->upload_index_origin, [self::INDEX_RECEIPT, self::INDEX_RECOVERED], true);
+    }
+
+    public function isFilingHeld(): bool
+    {
+        return $this->conflicting_upload_index !== null;
+    }
+
+    public function disputedIssuerCui(): ?string
+    {
+        return $this->isFilingHeld() ? ($this->disputed_issuer_cui ?? $this->token?->cui) : null;
+    }
+
+    /** @return Collection<int, EfacturaUpload> */
+    public function relatedDisputedUploads(): Collection
+    {
+        if (!$this->isFilingHeld()) {
+            return new Collection;
+        }
+
+        $references = $this->getConnection()->table('efactura_filing_references')
+            ->where('issuer_cui', $this->disputedIssuerCui())->where('disputed', true);
+
+        return self::query()->with('token')
+            ->whereIn('id', $references->select('upload_id')->where('upload_index', $this->conflicting_upload_index))
+            ->orderBy('id')->get();
+    }
+
     public function isTerminal(): bool
     {
         return $this->status->isTerminal();
@@ -150,7 +223,8 @@ class EfacturaUpload extends Model
      */
     public function scopeAwaitingDispatch(Builder $query): Builder
     {
-        return $query->where('status', UploadStatus::Pending)
+        return $query->whereNull('conflicting_upload_index')->whereNull('earlier_upload_index')
+            ->where('status', UploadStatus::Pending)
             ->where(fn (Builder $due) => $due->whereNull('next_poll_at')->orWhere('next_poll_at', '<=', now()));
     }
 
@@ -164,7 +238,7 @@ class EfacturaUpload extends Model
      */
     public function scopeNeedsStatusCheck(Builder $query): Builder
     {
-        return $query->where('status', UploadStatus::Processing)
+        return $query->whereNull('conflicting_upload_index')->where('status', UploadStatus::Processing)
             ->whereNotNull('upload_index')
             ->where(fn (Builder $due) => $due->whereNull('next_poll_at')->orWhere('next_poll_at', '<=', now()));
     }
@@ -177,7 +251,7 @@ class EfacturaUpload extends Model
      */
     public function scopeNeedsResponseDownload(Builder $query): Builder
     {
-        return $query->whereIn('status', [UploadStatus::Completed, UploadStatus::Failed])
+        return $query->whereNull('conflicting_upload_index')->whereIn('status', [UploadStatus::Completed, UploadStatus::Failed])
             ->whereNotNull('download_id')
             ->whereNull('response_path')
             ->where(fn (Builder $due) => $due->whereNull('next_poll_at')->orWhere('next_poll_at', '<=', now()))

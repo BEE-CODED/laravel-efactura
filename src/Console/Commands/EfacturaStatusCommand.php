@@ -58,6 +58,12 @@ class EfacturaStatusCommand extends Command
                 return self::FAILURE;
             }
 
+            if ($upload->isFilingHeld()) {
+                $this->warn("Upload #{$uploadId} is held for finance and support review.");
+
+                return self::SUCCESS;
+            }
+
             $this->info("Checking status for upload #{$uploadId}...");
             $outcome = $downloadService->checkStatus($upload);
 
@@ -80,15 +86,21 @@ class EfacturaStatusCommand extends Command
                 return self::SUCCESS;
             }
 
+            if ($upload->isFilingHeld()) {
+                $this->warn("Upload #{$uploadId} is held for finance and support review.");
+
+                return self::SUCCESS;
+            }
+
             if ($outcome === StatusCheckOutcome::NotPollable) {
                 $this->warn("Upload #{$uploadId} was not polled: ".match (true) {
                     $upload->isTerminal() => "it is already {$upload->status->value}.",
-                    !$upload->upload_index => 'it has no ANAF upload index yet.',
+                    ($upload->upload_index ?? '') === '' => 'it has no ANAF upload index yet.',
                     default => 'it has no e-Factura token.',
                 });
             }
 
-            if ($upload->download_id && !$upload->response_path) {
+            if (($upload->download_id ?? '') !== '' && !$upload->response_path) {
                 $this->info('Downloading response...');
                 // A skipped or failed download only logs; say so instead of implying it worked.
                 if (!$downloadService->downloadResponse($upload) && $upload->fresh()?->response_path === null) {

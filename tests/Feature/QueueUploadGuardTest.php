@@ -17,8 +17,10 @@ use BeeCoded\EFactura\Models\EfacturaToken;
 use BeeCoded\EFactura\Models\EfacturaUpload;
 use BeeCoded\EFactura\Services\UploadService;
 use BeeCoded\EFactura\Tests\Fixtures\TestInvoice;
+use Illuminate\Database\DeadlockException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 
 /**
  * queueUpload() used to create() unconditionally. Two calls for the same model — a
@@ -46,72 +48,58 @@ beforeEach(function () {
 });
 
 /**
- * Run $assertions against a faithfully simulated create/constraint race, then
- * clean up. POSTGRES-ONLY — skips on every other driver, with a real reason.
- *
- * A genuine race winner is a different request that has already COMMITTED on
- * another connection. That is what makes it survive queueFor()'s savepoint
- * rollback and be visible to the recovery re-read. Simulating it on our own
- * connection (via a plain `creating` listener) does not work once the savepoint
- * exists: the listener's insert lands inside the savepoint and is rolled back
- * with the failed one — and under RefreshDatabase every test already runs inside
- * a transaction, so the savepoint is always taken. So the winner must be
- * committed on a SECOND connection to the SAME database, which sqlite :memory:
- * cannot provide (a second connection there is a distinct, empty database).
- *
- * The winner is committed for real, outside RefreshDatabase's rolled-back
- * transaction, so it is deleted explicitly afterwards.
+ * The winning upload commits on another connection after the caller reads its snapshot.
+ * PostgreSQL's failed INSERT needs a savepoint. MariaDB's repeatable-read transaction
+ * needs a current read to find the winner. SQLite :memory: has no shared second connection.
  */
-function raceWinnerTest(object $test, Closure $assertions): void
+function raceWinnerTest(object $test, Closure $assertions, ?string $pendingIssuer = null): void
 {
-    if (DB::connection()->getDriverName() === 'sqlite') {
-        test()->markTestSkipped('Requires a driver that poisons transactions and shares a database across connections (Postgres). Runs on the CI Postgres job.');
-    }
-
-    if (DB::connection()->getDriverName() !== 'pgsql') {
-        // MySQL/MariaDB run REPEATABLE READ: the test's RefreshDatabase transaction keeps its
-        // snapshot from before the winner committed, so the recovery re-read cannot see it.
-        test()->markTestSkipped('Requires READ COMMITTED inside the test transaction (Postgres); under MySQL/MariaDB REPEATABLE READ the recovery re-read cannot see a winner committed after the snapshot. Runs on the CI Postgres job.');
+    $driver = DB::connection()->getDriverName();
+    if ($driver === 'sqlite') {
+        test()->markTestSkipped('Requires separate connections to the same database. Runs on PostgreSQL and MariaDB.');
     }
 
     $default = config('database.default');
-    config(['database.connections.efactura_race_winner' => config("database.connections.{$default}")]);
+    $configuration = config("database.connections.{$default}");
+    config(['database.connections.efactura_race_caller' => $configuration, 'database.connections.efactura_race_winner' => $configuration]);
     $winnerConnection = DB::connection('efactura_race_winner');
-    // Insurance: a cleanup query that ends up blocked on a lock the default connection
-    // still holds (its RefreshDatabase transaction stays open until teardown) must fail
-    // fast rather than hang the whole CI job. Postgres only.
-    $winnerConnection->statement("SET lock_timeout = '10s'");
-
-    // The token from beforeEach lives in RefreshDatabase's uncommitted transaction on
-    // the DEFAULT connection, so this second connection cannot see it — and the winning
-    // row's efactura_token_id FK would fail against it. Commit a token on the winner
-    // connection itself and point the winning row at that. (uploadable is polymorphic,
-    // so uploadable_id carries no FK and needs no such treatment.)
+    $winnerConnection->statement($driver === 'pgsql' ? "SET lock_timeout = '10s'" : 'SET SESSION innodb_lock_wait_timeout = 10');
     $winnerTokenId = $winnerConnection->table('efactura_tokens')->insertGetId([
-        'cui' => '99999999',
-        'access_token' => 'winner',
-        'refresh_token' => 'winner',
-        'expires_at' => now()->addHour(),
-        'is_active' => true,
-        'created_at' => now(),
-        'updated_at' => now(),
+        'cui' => '99999999', 'access_token' => 'winner', 'refresh_token' => 'winner',
+        'expires_at' => now()->addHour(), 'is_active' => true, 'created_at' => now(), 'updated_at' => now(),
     ]);
-    // The request resolves the winner's company too: a row under another company's token is refused.
-    $test->invoice->update(['cui' => '99999999']);
-
+    // RefreshDatabase's uncommitted fixtures are invisible on the other connections.
+    $test->invoice = TestInvoice::on('efactura_race_winner')->create(['number' => 'INV-RACE-1', 'cui' => '99999999', 'total' => 100])
+        ->setConnection('efactura_race_caller');
     $raced = false;
-    EfacturaUpload::creating(function () use (&$raced, $test, $winnerConnection, $winnerTokenId) {
+    $extraTokenId = null;
+    EfacturaUpload::creating(function () use (&$raced, &$extraTokenId, $test, $winnerConnection, $winnerTokenId, $pendingIssuer) {
         if ($raced) {
             return;
         }
         $raced = true;
 
-        // Commits immediately on the second connection: durable, outside our savepoint
-        // — a concurrent request that beat us to the insert and had already completed.
-        // Completed, not Pending, ON PURPOSE: queueFor()'s recovery reuses a Pending
-        // winner with an UPDATE, which row-locks it inside the default connection's
-        // still-open transaction and would deadlock the cleanup DELETE below forever.
-        // A Completed row is returned as-is with no write, so no lock is ever held.
+        if ($pendingIssuer !== null) {
+            $caller = DB::getDefaultConnection();
+            DB::setDefaultConnection($winnerConnection->getName());
+            try {
+                $invoice = clone $test->invoice;
+                if ($invoice->cui !== $pendingIssuer) {
+                    $extraTokenId = EfacturaToken::create([
+                        'cui' => $pendingIssuer, 'access_token' => 'winner', 'refresh_token' => 'winner',
+                        'expires_at' => now()->addHour(), 'is_active' => true,
+                    ])->id;
+                    $invoice->cui = $pendingIssuer;
+                }
+                $test->uploadService->queueUpload($invoice);
+            } finally {
+                DB::setDefaultConnection($caller);
+            }
+
+            return;
+        }
+
+        // This is a separate, committed request. Its terminal state must survive the race.
         $winnerConnection->table('efactura_uploads')->insert([
             'efactura_token_id' => $winnerTokenId,
             'uploadable_type' => TestInvoice::class,
@@ -127,8 +115,12 @@ function raceWinnerTest(object $test, Closure $assertions): void
     });
 
     try {
+        DB::setDefaultConnection('efactura_race_caller');
         $assertions();
+        expect($raced)->toBeTrue();
     } finally {
+        DB::setDefaultConnection($default);
+        DB::purge('efactura_race_caller');
         EfacturaUpload::flushEventListeners();
         // Both rows were committed on the winner connection, so RefreshDatabase's
         // rollback does not reach them. Remove them so tests stay isolated.
@@ -136,7 +128,9 @@ function raceWinnerTest(object $test, Closure $assertions): void
             ->where('uploadable_type', TestInvoice::class)
             ->where('uploadable_id', $test->invoice->id)
             ->delete();
-        $winnerConnection->table('efactura_tokens')->where('id', $winnerTokenId)->delete();
+        $winnerConnection->table('efactura_tokens')->whereIn('id', array_filter([$winnerTokenId, $extraTokenId]))->delete();
+        $winnerConnection->table($test->invoice->getTable())->where('id', $test->invoice->id)->delete();
+        DB::purge('efactura_race_winner');
     }
 }
 
@@ -535,16 +529,9 @@ describe('the create/constraint race inside a caller transaction', function () {
      * withSavepointIfNeeded(): inside a transaction it opens a SAVEPOINT and rolls
      * back only to it, leaving the caller's transaction usable.
      *
-     * WHY THE WINNER IS ON A SEPARATE CONNECTION: a savepoint rollback also undoes
-     * any row inserted on the SAME connection after the savepoint. A real race
-     * winner is a different request that has already COMMITTED on another
-     * connection, so it survives our rollback — which is exactly what makes
-     * findExisting able to see it. Simulating the winner on our own connection
-     * (as the no-transaction race test does) would have it swept away by the
-     * savepoint. That separate, committed connection is why this is Postgres-only:
-     * on sqlite :memory: a second connection is a distinct database with no shared
-     * table. The CI matrix runs this against a real Postgres, where the pre-fix
-     * code aborts the caller transaction at the re-read.
+     * A separate committed winner also tests whether MariaDB can recover a row newer
+     * than the caller's repeatable-read snapshot. When MariaDB's snapshot isolation
+     * reports a write conflict (1020), Laravel retries the caller's whole transaction.
      */
     it('leaves the caller transaction usable after recovering from the race', function () {
         raceWinnerTest($this, function () {
@@ -559,11 +546,51 @@ describe('the create/constraint race inside a caller transaction', function () {
                 $this->invoice->update(['number' => 'INV-POST-RACE']);
 
                 return $upload;
-            });
+            }, attempts: 3);
 
             expect($result->uploadable_id)->toBe($this->invoice->id)
                 ->and(EfacturaUpload::count())->toBe(1)
                 ->and($this->invoice->fresh()->number)->toBe('INV-POST-RACE');
         });
     });
+
+    it('reuses a newly committed pending upload under an older admission snapshot', function (bool $changeIssuer, int $attempts, bool $b2c) {
+        if (DB::connection()->getDriverName() !== 'mariadb') {
+            $this->markTestSkipped('Exercises MariaDB repeatable-read recovery after a committed competing admission.');
+        }
+        $this->freezeSecond();
+        Http::fake();
+        $originalCui = $changeIssuer ? '87654321' : '99999999';
+        raceWinnerTest($this, function () use ($changeIssuer, $attempts, $b2c, $originalCui) {
+            DB::statement('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            DB::statement('SET SESSION innodb_snapshot_isolation = OFF');
+            $runs = 0;
+            $admit = function () use (&$runs, $b2c) {
+                $runs++;
+
+                return $b2c ? $this->uploadService->queueB2CUpload($this->invoice) : $this->uploadService->queueUpload($this->invoice);
+            };
+            $refused = $changeIssuer && $attempts === 1;
+            if ($refused) {
+                expect(fn () => DB::transaction($admit, $attempts))->toThrow(function (DeadlockException $e) {
+                    expect((string) $e->getCode())->toBe('40001');
+                });
+            } else {
+                $accepted = DB::transaction($admit, $attempts);
+                expect($accepted->isPending())->toBeTrue()->and($accepted->is_b2c)->toBe($b2c);
+            }
+
+            $row = EfacturaUpload::sole();
+            expect($runs)->toBe($changeIssuer && !$refused ? 2 : 1)
+                ->and($row->uploadable_id)->toBe($this->invoice->id)
+                ->and($row->token->cui)->toBe($refused ? $originalCui : $this->invoice->cui)
+                ->and($row->is_b2c)->toBe(!$refused && $b2c);
+            Http::assertNothingSent();
+        }, pendingIssuer: $originalCui);
+    })->with([
+        'one-attempt transfer preserves its winner' => [true, 1, true],
+        'retried transfer applies its new options' => [true, 3, true],
+        'same issuer and unchanged options' => [false, 1, false],
+        'same issuer and different options' => [false, 1, true],
+    ]);
 });

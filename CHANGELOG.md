@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Entries start at 4.0.0. To
 upgrade from 2.x, follow the v3.1.1 README first.
 
+## [Unreleased]
+
+### Added
+
+- `EfacturaUpload::parkedAttemptId()` identifies the indeterminate outcome an operator reviewed.
+  `UploadService::resolveParkedAsFiled()` links a verified index under that identity.
+  `acceptIndeterminateResend()` records acceptance of possible duplicate filing and returns the
+  row to pending. Both reject stale decisions. A confirmed filing stays protected if a subsequent
+  status read parks it again. Pipeline migrations 000012 and 000013 supply the nullable decision metadata.
+  Historical parked outcomes receive a stable application-facing identity without a data rewrite.
+
+- Pipeline migration 000015 preserves replaced or disputed references and their private evidence.
+  Ordinary receipts stay on the current upload with their origin and transmission identity. A genuine
+  same-issuer collision puts every claimant on a support hold, including an already completed filing.
+  The reconciliation list identifies the affected uploads. Manual duplicate references are refused.
+  Late receipts remain associated with their original transmissions. Both existing public reconciliation
+  methods and interactive CLI confirmations refuse a parked attempt that changed during review.
+- `FilingAttributionChanged` invalidates each affected upload after a dispute or second possible filing
+  commits. Read the authorized invoice before presenting its verdict or archive.
+
+### Changed
+
+- A queue admission inside an older repeatable-read transaction can raise SQLSTATE `40001`
+  when a concurrent winner needs to change issuer or be recycled after a definitive failure.
+  Laravel can replay the enclosing transaction with its configured retry count.
+- Upload preparation tracks the owning worker separately from the queued dispatch. A delivery
+  waiting past five minutes can still start. A worker lost during preparation counts once at
+  the next recovery, including when Redis uses a long reservation such as 1,020 seconds. Five
+  interrupted preparations abandon the upload. A worker lost after claiming transmission still
+  requires reconciliation. Immediate jobs and inline uploads use the same preparation claim.
+- Run the new pipeline migration 000012 before starting the new code. Its nullable ownership
+  columns preserve existing upload states and retry dates. Token-only installations keep their
+  existing migration set. The optional 4.1 timestamp lease still checks the exact reserved time.
+
 ## [4.1.0] - 2026-11-19
 
 ### Added

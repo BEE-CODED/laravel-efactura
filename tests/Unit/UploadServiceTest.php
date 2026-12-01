@@ -162,50 +162,9 @@ describe('UploadService', function () {
             expect($this->upload->fresh()->status)->toBe(UploadStatus::Processing);
         });
 
-        it('fails upload when token is missing', function () {
-            Event::fake([InvoiceFailed::class]);
-
-            // Its own model: an upload row is now unique per uploadable, and the
-            // beforeEach already registered one for $this->invoice.
-            $orphanInvoice = TestInvoice::create([
-                'number' => 'INV-ORPHAN',
-                'cui' => '12345678',
-                'total' => 100,
-            ]);
-
-            // token_id is NOT NULL behind a cascade FK, so a genuinely orphaned upload
-            // cannot exist. Create a valid row, then null the loaded relation to exercise
-            // processUpload()'s `if (! $upload->token)` guard without dangling data.
-            $orphanUpload = EfacturaUpload::create([
-                'efactura_token_id' => $this->token->id,
-                'uploadable_type' => TestInvoice::class,
-                'uploadable_id' => $orphanInvoice->id,
-                'status' => UploadStatus::Pending,
-                'standard' => 'UBL',
-            ]);
-            $orphanUpload->setRelation('token', null);
-
-            $this->uploadService->processUpload($orphanUpload);
-
-            $orphanUpload->refresh();
-            expect($orphanUpload->status)->toBe(UploadStatus::Failed)
-                ->and($orphanUpload->errors)->toContain('No associated token found for upload');
-
-            Event::assertDispatched(InvoiceFailed::class);
-        });
-
         it('processes upload successfully', function () {
             Event::fake([InvoiceUploaded::class]);
             Storage::fake('local');
-
-            // Use swap to completely replace the facade
-            UblBuilder::swap(new class
-            {
-                public function generateInvoiceXml($data): string
-                {
-                    return '<Invoice>test</Invoice>';
-                }
-            });
 
             $mockResponse = UploadResponseData::fromAnafResponse(['ExecutionStatus' => '0', 'index_incarcare' => '5001234']);
 
@@ -227,14 +186,6 @@ describe('UploadService', function () {
         it('handles upload failure response', function () {
             Event::fake([InvoiceFailed::class]);
             Storage::fake('local');
-
-            UblBuilder::swap(new class
-            {
-                public function generateInvoiceXml($data): string
-                {
-                    return '<Invoice>test</Invoice>';
-                }
-            });
 
             $mockResponse = UploadResponseData::fromAnafResponse([
                 'ExecutionStatus' => '1',
@@ -268,14 +219,6 @@ describe('UploadService', function () {
         it('parks an unrecognised exception during upload as indeterminate', function () {
             Event::fake([InvoiceFailed::class]);
             Storage::fake('local');
-
-            UblBuilder::swap(new class
-            {
-                public function generateInvoiceXml($data): string
-                {
-                    return '<Invoice>test</Invoice>';
-                }
-            });
 
             $this->tokenService->shouldReceive('executeWithClient')
                 ->once()
@@ -319,14 +262,6 @@ describe('UploadService', function () {
             Event::fake([InvoiceFailed::class]);
             Storage::fake('local');
 
-            UblBuilder::swap(new class
-            {
-                public function generateInvoiceXml($data): string
-                {
-                    return '<Invoice>test</Invoice>';
-                }
-            });
-
             // Throws WITHOUT invoking the operation: the client never got the document.
             $this->tokenService->shouldReceive('executeWithClient')
                 ->once()
@@ -351,14 +286,6 @@ describe('UploadService', function () {
         it('leaves the upload pending and uncounted after an authentication failure', function () {
             Event::fake([InvoiceFailed::class]);
             Storage::fake('local');
-
-            UblBuilder::swap(new class
-            {
-                public function generateInvoiceXml($data): string
-                {
-                    return '<Invoice>test</Invoice>';
-                }
-            });
 
             // Thrown by the client the operation already holds: the SDK's in-call refresh.
             $client = Mockery::mock(EFacturaClient::class);

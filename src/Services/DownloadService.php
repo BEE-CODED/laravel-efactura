@@ -41,6 +41,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 /**
  * Every ANAF read claims its row first, by writing the row's next try (PollSchedule), so
@@ -79,7 +80,7 @@ class DownloadService
     {
         PipelineTablesDisabledException::throwIfDisabled();
 
-        if (!$upload->upload_index || $upload->isTerminal()) {
+        if (($upload->upload_index ?? '') === '' || $upload->isTerminal() || $upload->isFilingHeld()) {
             return StatusCheckOutcome::NotPollable;
         }
 
@@ -184,9 +185,7 @@ class DownloadService
             if ($verdict === StatusVerdict::Rejected) {
                 $errors = $response->errors ?? [__('efactura::messages.processing_failed_at_anaf')];
                 // ANAF processed the document and rejected it on its merits: terminal.
-                if ($this->recordFailure($upload, $errors, $response->idDescarcare, FailureReason::Validation)) {
-                    rescue(fn () => event(new InvoiceFailed($upload, $errors)));
-                }
+                $this->recordFailure($upload, $errors, $response->idDescarcare, FailureReason::Validation);
 
                 return StatusCheckOutcome::Checked;
             }
@@ -195,9 +194,7 @@ class DownloadService
             if ($verdict === StatusVerdict::NotProcessed) {
                 $errors = $response->errors ?: [__('efactura::messages.not_processed_at_anaf')];
                 // Validation is not retryable: the document is never re-submitted automatically.
-                if ($this->recordFailure($upload, $errors, null, FailureReason::Validation)) {
-                    rescue(fn () => event(new InvoiceFailed($upload, $errors)));
-                }
+                $this->recordFailure($upload, $errors, null, FailureReason::Validation);
 
                 return StatusCheckOutcome::Checked;
             }
@@ -242,21 +239,22 @@ class DownloadService
      */
     private function countPermanentStatusFailure(EfacturaUpload $upload, \Throwable $e): void
     {
-        // Guarded like recordVerdict(): a failure for an old index is not the re-sent row's.
-        if ($this->pollRow($upload)->increment('status_failures') === 0) {
+        $filing = $this->pollRow($upload);
+        if ($filing->increment('status_failures') === 0) {
             return;
         }
 
-        $failures = (int) EfacturaUpload::whereKey($upload->id)->value('status_failures');
-
+        $failures = (int) $filing->useWritePdo()->value('status_failures');
         if ($failures < self::MAX_STATUS_FAILURES) {
             return;
         }
 
-        $this->parkAsIndeterminate($upload, [
+        // A concurrent readable answer resets the count. Only the filing that still has
+        // this refusal count may be parked and announced by this read.
+        $this->recordFailure($upload, [
             __('efactura::messages.status_poll_failures_exhausted', ['index' => $upload->upload_index, 'count' => $failures]),
             $e->getMessage(),
-        ]);
+        ], null, FailureReason::Indeterminate, $failures);
     }
 
     /**
@@ -304,17 +302,7 @@ class DownloadService
             $downloadId = null;
         }
 
-        if (!$this->recordFailure($upload, $errors, $downloadId, FailureReason::Indeterminate)) {
-            return;
-        }
-
-        Log::error('EFactura: parking upload for reconciliation', [
-            'upload_id' => $upload->id,
-            'upload_index' => $upload->upload_index,
-            'errors' => $errors,
-        ]);
-
-        rescue(fn () => event(new InvoiceFailed($upload, $errors)));
+        $this->recordFailure($upload, $errors, $downloadId, FailureReason::Indeterminate);
     }
 
     /**
@@ -328,9 +316,13 @@ class DownloadService
      * @param  array<string, mixed>  $attributes
      * @return bool Whether this call recorded it.
      */
-    private function recordVerdict(EfacturaUpload $upload, array $attributes): bool
+    private function recordVerdict(EfacturaUpload $upload, array $attributes, ?int $expectedFailures = null): bool
     {
-        $recorded = $this->pollRow($upload)->update([...$attributes, 'next_poll_at' => null]) > 0;
+        $filing = $this->pollRow($upload);
+        if ($expectedFailures !== null) {
+            $filing->where('status_failures', $expectedFailures);
+        }
+        $recorded = $filing->update([...$attributes, 'next_poll_at' => null]) > 0;
 
         if ($recorded) {
             $upload->refresh();
@@ -344,15 +336,39 @@ class DownloadService
      *
      * @param  array<int, mixed>  $errors
      */
-    private function recordFailure(EfacturaUpload $upload, array $errors, ?string $downloadId, FailureReason $reason): bool
+    private function recordFailure(EfacturaUpload $upload, array $errors, ?string $downloadId, FailureReason $reason, ?int $expectedFailures = null): void
     {
-        return $this->recordVerdict($upload, [
+        $filing = $this->filingRow($upload);
+        $outcomeId = $reason === FailureReason::Indeterminate ? (string) Str::uuid() : null;
+        if ($outcomeId !== null) {
+            $filing->where('failure_outcome_id', $outcomeId);
+        }
+
+        $recorded = $this->recordVerdict($upload, [
             'status' => UploadStatus::Failed,
             'failure_reason' => $reason,
+            ...($outcomeId !== null ? ['failure_outcome_id' => $outcomeId] : []),
             'errors' => $errors,
             'processed_at' => now(),
             ...($downloadId !== null ? ['download_id' => $downloadId] : []),
-        ]);
+        ], $expectedFailures);
+        if (!$recorded) {
+            return;
+        }
+
+        $upload->getConnection()->afterCommit(static function () use ($filing, $errors, $reason) {
+            $current = $filing->useWritePdo()->where('status', UploadStatus::Failed)->where('failure_reason', $reason)->first();
+            if ($current !== null) {
+                rescue(static fn () => event(new InvoiceFailed($current, $errors)));
+            }
+        });
+        if ($reason === FailureReason::Indeterminate) {
+            Log::error('EFactura: parking upload for reconciliation', [
+                'upload_id' => $upload->id,
+                'upload_index' => $upload->upload_index,
+                'errors' => $errors,
+            ]);
+        }
     }
 
     /**
@@ -364,7 +380,7 @@ class DownloadService
     {
         PipelineTablesDisabledException::throwIfDisabled();
 
-        if (!$upload->download_id || $upload->response_path) {
+        if (($upload->download_id ?? '') === '' || $upload->response_path || $upload->isFilingHeld()) {
             return false;
         }
 
@@ -425,21 +441,18 @@ class DownloadService
 
             // Guarded: an overlapping run may have stored it already, and announced it; and a
             // row re-queued meanwhile (a new or no download id) must not get this attempt's file.
-            $stored = $this->storeThenRecord(
-                fn () => $this->storeResponse($upload, $response->content),
-                fn (string $path) => $this->responseRow($upload)->update(['response_path' => $path, 'response_verification' => $verification, 'response_failed_at' => null]) > 0,
-                fn () => EfacturaUpload::whereKey($upload->id)->value('response_path'),
-            );
-
-            if (!$stored) {
+            $disk = config('efactura.storage.disk', 'local');
+            $path = $this->storeResponse($upload, $response->content);
+            if (!$this->recordStoredResponse($upload, $disk, $path, $verification)) {
                 return false;
             }
 
             $upload->refresh();
 
             // Only fire InvoiceProcessed for successful uploads, not error report downloads
-            if ($upload->status === UploadStatus::Completed) {
-                rescue(fn () => event(new InvoiceProcessed($upload)));
+            if ($upload->status === UploadStatus::Completed && !$upload->isFilingHeld() && $upload->response_disk === $disk && $upload->response_path === $path) {
+                $event = new InvoiceProcessed(clone $upload);
+                $upload->getConnection()->afterCommit(static fn () => rescue(static fn () => event($event)));
             }
 
             return true;
@@ -470,15 +483,22 @@ class DownloadService
     protected function verifyResponse(EfacturaUpload $upload, string $archive): ?ResponseVerification
     {
         try {
-            $disk = Storage::disk(config('efactura.storage.disk', 'local'));
-            // exists() first: a disk with `throw => true` throws on a missing file instead of
-            // returning null, and a file no longer stored means limits only.
-            $uploadedXml = $upload->status === UploadStatus::Completed && $upload->xml_path && $disk->exists($upload->xml_path)
-                ? $disk->get($upload->xml_path)
-                : null;
-            // A stored file a non-throwing disk could not read is a local failure, not "limits only".
-            if ($uploadedXml === null && $upload->status === UploadStatus::Completed && $upload->xml_path && $disk->exists($upload->xml_path)) {
-                throw new \RuntimeException('The stored upload XML could not be read.');
+            $uploadedXml = null;
+            if ($upload->status === UploadStatus::Completed && $upload->xml_path) {
+                $diskName = $upload->xml_disk ?? config('efactura.storage.disk', 'local');
+                $disk = Storage::disk($diskName);
+                if ($disk->exists($upload->xml_path)) {
+                    $uploadedXml = $disk->get($upload->xml_path);
+                    if ($uploadedXml === null) {
+                        throw new \RuntimeException('The stored upload XML could not be read.');
+                    }
+                } else {
+                    Log::warning('EFactura: original XML is missing, checking response archive limits only', [
+                        'upload_id' => $upload->id,
+                        'xml_disk' => $diskName,
+                        'xml_path' => $upload->xml_path,
+                    ]);
+                }
             }
 
             $this->archiveInspector->verify($archive, $uploadedXml);
@@ -553,7 +573,7 @@ class DownloadService
     {
         PipelineTablesDisabledException::throwIfDisabled();
 
-        if ($message->is_downloaded || !$message->download_id) {
+        if ($message->is_downloaded || ($message->download_id ?? '') === '') {
             return false;
         }
 
@@ -903,18 +923,26 @@ class DownloadService
             || ($e instanceof ArchiveLimitException && $e->reason !== ArchiveLimitReason::Io);
     }
 
+    /** @return Builder<EfacturaUpload> The original, undisputed transmission under the grant and reference that were read. */
+    private function filingRow(EfacturaUpload $upload): Builder
+    {
+        return EfacturaUpload::whereKey($upload->id)
+            ->where('efactura_token_id', $upload->efactura_token_id)
+            ->where('transmission_attempt_id', $upload->transmission_attempt_id)
+            ->where('upload_index', $upload->upload_index)
+            ->whereNull('conflicting_upload_index');
+    }
+
     /** @return Builder<EfacturaUpload> The upload while it is Processing under the index read. */
     private function pollRow(EfacturaUpload $upload): Builder
     {
-        return EfacturaUpload::whereKey($upload->id)
-            ->where('status', UploadStatus::Processing)
-            ->where('upload_index', $upload->upload_index);
+        return $this->filingRow($upload)->where('status', UploadStatus::Processing);
     }
 
     /** @return Builder<EfacturaUpload> The upload while this download id's response is missing. */
     private function responseRow(EfacturaUpload $upload): Builder
     {
-        return EfacturaUpload::whereKey($upload->id)
+        return $this->filingRow($upload)
             ->where('download_id', $upload->download_id)
             ->whereNull('response_path');
     }
@@ -923,6 +951,42 @@ class DownloadService
     private function messageRow(EfacturaMessage $message): Builder
     {
         return EfacturaMessage::whereKey($message->id)->where('is_downloaded', false);
+    }
+
+    private function recordStoredResponse(EfacturaUpload $upload, string $disk, string $path, ResponseVerification $verification): bool
+    {
+        $readyToCommit = false;
+        try {
+            // A transaction prevents Laravel from replaying this write after an uncertain acknowledgement.
+            $recorded = $upload->getConnection()->transaction(function () use ($upload, $disk, $path, $verification, &$readyToCommit) {
+                $readyToCommit = $this->responseRow($upload)->update([
+                    'response_disk' => $disk,
+                    'response_path' => $path,
+                    'response_verification' => $verification,
+                    'response_failed_at' => null,
+                ]) > 0;
+
+                return $readyToCommit;
+            });
+        } catch (\Throwable $e) {
+            if (!$readyToCommit) {
+                // The transaction body failed before a commit was possible.
+                rescue(fn () => Storage::disk($disk)->delete($path));
+            } elseif (EfacturaUpload::query()->useWritePdo()->whereKey($upload->id)
+                ->where('response_disk', $disk)->where('response_path', $path)->exists()) {
+                return true;
+            }
+
+            // An unacknowledged commit may already have passed this object to historical evidence.
+            throw $e;
+        }
+
+        if (!$recorded) {
+            // Every attempt has its own key, so a definite loser owns only this object.
+            rescue(fn () => Storage::disk($disk)->delete($path));
+        }
+
+        return $recorded;
     }
 
     /**
@@ -934,14 +998,15 @@ class DownloadService
         $basePath = config('efactura.storage.path', 'efactura');
 
         $filename = sprintf(
-            '%s/responses/%s/%s_%s.zip',
+            '%s/responses/%s/%s_%s_%s.zip',
             $basePath,
             $upload->token->cui,
             $upload->id,
-            now()->format('Ymd_His')
+            now()->format('Ymd_His'),
+            Str::ulid(),
         );
 
-        if (!Storage::disk($disk)->put($filename, $content)) {
+        if (!Storage::disk($disk)->put($filename, $content, 'private')) {
             throw new \RuntimeException("Could not store the response at {$filename} on disk {$disk}");
         }
 

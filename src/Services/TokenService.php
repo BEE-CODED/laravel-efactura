@@ -68,7 +68,7 @@ class TokenService
     {
         $cui = VatNumberValidator::canonical($cui);
 
-        return $cui === null ? null : EfacturaToken::active()->forCui($cui)->first();
+        return $cui === null ? null : EfacturaToken::active()->forCui($cui)->useWritePdo()->first();
     }
 
     /**

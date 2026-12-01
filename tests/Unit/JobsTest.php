@@ -210,7 +210,7 @@ describe('ProcessSingleUpload Job', function () {
         ]);
 
         $uploadService = Mockery::mock(UploadService::class);
-        $uploadService->shouldNotReceive('processUpload');
+        $uploadService->shouldNotReceive('processDelivery');
 
         (new ProcessSingleUpload($upload))->handle($uploadService);
     });
@@ -227,7 +227,7 @@ describe('ProcessSingleUpload Job', function () {
         ]);
 
         $uploadService = Mockery::mock(UploadService::class);
-        $uploadService->shouldNotReceive('processUpload');
+        $uploadService->shouldNotReceive('processDelivery');
 
         (new ProcessSingleUpload($upload))->handle($uploadService);
     });
@@ -244,9 +244,9 @@ describe('ProcessSingleUpload Job', function () {
         ]);
 
         $uploadService = Mockery::mock(UploadService::class);
-        $uploadService->shouldReceive('processUpload')
+        $uploadService->shouldReceive('processDelivery')
             ->once()
-            ->with(Mockery::on(fn ($arg) => $arg->id === $upload->id), '2026-11-16 12:05:00');
+            ->with(Mockery::on(fn ($arg) => $arg->id === $upload->id), '2026-11-16 12:05:00', null, Mockery::type('string'));
 
         (new ProcessSingleUpload($upload, '2026-11-16 12:05:00'))->handle($uploadService);
     });
@@ -262,8 +262,8 @@ describe('ProcessSingleUpload Job', function () {
         $failure = new RuntimeException('Something went wrong');
 
         $uploadService = Mockery::mock(UploadService::class);
-        $uploadService->shouldReceive('jobFailed')->once()
-            ->with(Mockery::on(fn ($arg) => $arg->is($upload)), '2026-11-16 12:05:00', $failure);
+        $uploadService->shouldReceive('deliveryFailed')->once()
+            ->with(Mockery::on(fn ($arg) => $arg->is($upload)), Mockery::type('string'), $failure);
         $this->instance(UploadService::class, $uploadService);
 
         (new ProcessSingleUpload($upload, '2026-11-16 12:05:00'))->failed($failure);

@@ -61,7 +61,7 @@ describe('a job that dies mid-flight', function () {
     it('parks the stranded uploading row as indeterminate instead of leaving it forever', function () {
         $upload = makeUploadingRow();
 
-        (new ProcessSingleUpload($upload))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload, null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         $upload->refresh();
 
@@ -73,7 +73,7 @@ describe('a job that dies mid-flight', function () {
         Queue::fake();
         $upload = makeUploadingRow();
 
-        (new ProcessSingleUpload($upload))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload, null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         expect(app(UploadService::class)->dispatchPendingUploads($this->token))->toBe(0)
             ->and($upload->fresh()->status)->toBe(UploadStatus::Failed);
@@ -84,7 +84,7 @@ describe('a job that dies mid-flight', function () {
         Event::fake([InvoiceFailed::class]);
 
         $upload = makeUploadingRow();
-        (new ProcessSingleUpload($upload))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload, null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         // With the row's errors, including the warning that ANAF may have received it.
         Event::assertDispatched(InvoiceFailed::class, fn (InvoiceFailed $e) => $e->errors === $upload->fresh()->errors && count($e->errors) === 2);
@@ -106,7 +106,7 @@ describe('a job that dies mid-flight', function () {
             }
         });
 
-        (new ProcessSingleUpload($upload))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload, null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         expect($ran)->toBeTrue()
             ->and($logged)->toBe(1)
@@ -141,7 +141,7 @@ describe('a job that dies mid-flight', function () {
             'standard' => 'UBL',
         ]);
 
-        (new ProcessSingleUpload($upload))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload, null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         expect($upload->fresh()->status)->toBe(UploadStatus::Processing)
             ->and($upload->fresh()->failure_reason)->toBeNull();
@@ -165,7 +165,7 @@ describe('a job that fails before anything was sent', function () {
         ]);
 
         foreach (range(1, UploadService::MAX_TRANSIENT_ATTEMPTS - 1) as $attempt) {
-            (new ProcessSingleUpload($upload->fresh()))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+            app(UploadService::class)->jobFailed($upload->fresh(), null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
             expect($upload->fresh())->status->toBe(UploadStatus::Pending)
                 ->failure_reason->toBe(FailureReason::Transient)
@@ -173,7 +173,7 @@ describe('a job that fails before anything was sent', function () {
             $this->travel(UploadService::TRANSIENT_RETRY_DELAY + 1)->seconds();
         }
 
-        (new ProcessSingleUpload($upload->fresh()))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload->fresh(), null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         $upload->refresh();
         expect($upload->status)->toBe(UploadStatus::Failed)
@@ -196,7 +196,7 @@ describe('a job that fails before anything was sent', function () {
             'standard' => 'UBL',
         ]);
 
-        (new ProcessSingleUpload($upload))->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
+        app(UploadService::class)->jobFailed($upload, null, new TimeoutExceededException('ProcessSingleUpload has timed out.'));
 
         expect(app(UploadService::class)->dispatchPendingUploads($this->token))->toBe(0);
         Queue::assertNothingPushed();
@@ -206,61 +206,6 @@ describe('a job that fails before anything was sent', function () {
     });
 
     // The worker reports a timeout as TimeoutExceededException, a MaxAttemptsExceededException.
-    it('counts a timeout of the job the dispatcher leased the row to', function () {
-        $this->freezeSecond();
-        Queue::fake();
-        $upload = EfacturaUpload::create([
-            'efactura_token_id' => $this->token->id,
-            'uploadable_type' => 'App\\Models\\Invoice',
-            'uploadable_id' => 8,
-            'status' => UploadStatus::Pending,
-            'standard' => 'UBL',
-        ]);
-        app(UploadService::class)->dispatchPendingUploads($this->token);
-        $job = Queue::pushed(ProcessSingleUpload::class)->first();
-
-        $job->failed(new TimeoutExceededException('ProcessSingleUpload has timed out.'));
-
-        expect($upload->fresh())->status->toBe(UploadStatus::Pending)
-            ->failure_reason->toBe(FailureReason::Transient)
-            ->status_failures->toBe(1)
-            ->and($upload->fresh()->next_poll_at->timestamp)->toBe(now()->addSeconds(UploadService::TRANSIENT_RETRY_DELAY)->timestamp);
-    });
-
-    // A worker that dies preparing the document (out of memory building the UBL) never calls
-    // failed(); the queue's redelivery fails with MaxAttemptsExceededException instead. The row
-    // still holds that job's lease, so the try counts, and repeated deaths end the upload.
-    it('counts a job whose worker died preparing the upload when the queue gives up on its redelivery', function () {
-        Queue::fake();
-        Event::fake([InvoiceFailed::class]);
-        $upload = EfacturaUpload::create([
-            'efactura_token_id' => $this->token->id,
-            'uploadable_type' => 'App\\Models\\Invoice',
-            'uploadable_id' => 9,
-            'status' => UploadStatus::Pending,
-            'standard' => 'UBL',
-        ]);
-
-        foreach (range(1, UploadService::MAX_TRANSIENT_ATTEMPTS - 1) as $attempt) {
-            expect(app(UploadService::class)->dispatchPendingUploads($this->token))->toBe(1);
-            Queue::pushed(ProcessSingleUpload::class)->last()
-                ->failed(new MaxAttemptsExceededException('ProcessSingleUpload has been attempted too many times.'));
-
-            expect($upload->fresh())->status->toBe(UploadStatus::Pending)
-                ->failure_reason->toBe(FailureReason::Transient)
-                ->status_failures->toBe($attempt);
-            $this->travel(UploadService::TRANSIENT_RETRY_DELAY + 1)->seconds();
-        }
-
-        expect(app(UploadService::class)->dispatchPendingUploads($this->token))->toBe(1);
-        Queue::pushed(ProcessSingleUpload::class)->last()
-            ->failed(new MaxAttemptsExceededException('ProcessSingleUpload has been attempted too many times.'));
-
-        expect($upload->fresh())->status->toBe(UploadStatus::Failed)
-            ->failure_reason->toBe(FailureReason::Abandoned);
-        Event::assertDispatchedTimes(InvoiceFailed::class, 1);
-    });
-
     it('leaves the row to a later dispatch when the queue gives up on an older job copy', function () {
         Queue::fake();
         $upload = EfacturaUpload::create([

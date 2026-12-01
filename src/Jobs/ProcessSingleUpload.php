@@ -21,6 +21,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Str;
 use Throwable;
 
 /**
@@ -31,6 +32,11 @@ use Throwable;
 class ProcessSingleUpload implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
+
+    // Declared defaults also apply when Laravel restores a 4.1 payload without these fields.
+    public ?string $dispatchId = null;
+
+    public ?string $deliveryId = null;
 
     public int $tries = 1;
 
@@ -46,7 +52,10 @@ class ProcessSingleUpload implements ShouldQueue
     public function __construct(
         public EfacturaUpload $upload,
         public ?string $lease = null,
+        ?string $dispatchId = null,
     ) {
+        $this->dispatchId = $dispatchId;
+        $this->deliveryId = (string) Str::uuid();
         $this->onConnection(config('efactura.connection') ?: null)->onQueue(config('efactura.queue'));
     }
 
@@ -59,7 +68,8 @@ class ProcessSingleUpload implements ShouldQueue
             return;
         }
 
-        $uploadService->processUpload($this->upload, $this->lease);
+        $owner = $this->deliveryId ?? $this->job?->uuid();
+        $uploadService->processDelivery($this->upload, $this->lease, $this->dispatchId, $owner ?? (string) Str::uuid());
     }
 
     /**
@@ -71,6 +81,12 @@ class ProcessSingleUpload implements ShouldQueue
      */
     public function failed(Throwable $exception): void
     {
-        app(UploadService::class)->jobFailed($this->upload, $this->lease, $exception);
+        $service = app(UploadService::class);
+        $owner = $this->deliveryId ?? $this->job?->uuid();
+        if ($owner !== null) {
+            $service->deliveryFailed($this->upload, $owner, $exception);
+        } else {
+            $service->jobFailed($this->upload, $this->lease, $exception);
+        }
     }
 }

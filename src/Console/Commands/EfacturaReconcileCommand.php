@@ -88,6 +88,20 @@ class EfacturaReconcileCommand extends Command
             return self::SUCCESS;
         }
 
+        [$held, $uploads] = $uploads->partition(fn (EfacturaUpload $row) => $row->isFilingHeld() || $row->earlier_upload_index !== null);
+        if ($held->isNotEmpty()) {
+            $this->warn('Support review required: disputed or multiple filings. No CLI reconciliation or resend is permitted.');
+            $this->table(['ID', 'Original CUI', 'Model', 'Model ID', 'Disputed reference', 'Earlier receipt', 'Current reference'],
+                $held->map(fn (EfacturaUpload $row) => [
+                    $row->id, $row->disputedIssuerCui() ?? $row->token?->cui, class_basename($row->uploadable_type),
+                    $row->uploadable_id, $row->conflicting_upload_index, $row->earlier_upload_index, $row->upload_index,
+                ])->all());
+            $this->line('Preserve the filing references and private files. Finance should verify the documents in SPV and contact support.');
+            if ($uploads->isEmpty()) {
+                return self::SUCCESS;
+            }
+        }
+
         $this->warn("{$uploads->count()} upload(s) have an UNKNOWN delivery status at ANAF.");
         $this->newLine();
 
@@ -98,7 +112,7 @@ class EfacturaReconcileCommand extends Command
                 $upload->token->cui,
                 class_basename($upload->uploadable_type),
                 $upload->uploadable_id,
-                $upload->upload_index ?? '—',
+                $upload->observedUploadIndex() ?? '—',
                 // In Romanian time with its zone, as SPV shows it; processed_at is when it was parked.
                 $upload->uploaded_at?->copy()->setTimezone(DateHelper::ANAF_TIMEZONE)->format('Y-m-d H:i:s T') ?? '—',
                 $upload->processed_at?->copy()->setTimezone(DateHelper::ANAF_TIMEZONE)->format('Y-m-d H:i:s T') ?? '—',
@@ -127,7 +141,7 @@ class EfacturaReconcileCommand extends Command
     {
         $index = $this->option('index');
 
-        if (!$index) {
+        if (($index ?? '') === '') {
             $this->error('--index is required with --filed: supply the index_incarcare ANAF assigned.');
 
             return self::FAILURE;
@@ -138,12 +152,16 @@ class EfacturaReconcileCommand extends Command
         if (!$upload) {
             return self::FAILURE;
         }
+        if ($upload->isFilingHeld() || $upload->earlier_upload_index !== null) {
+            return $this->notAwaiting($upload);
+        }
 
         $index = trim((string) $index);
+        $previousIndex = $upload->observedUploadIndex();
 
         // A row parked by a status check keeps the index ANAF issued; another one follows a different document.
-        if ($upload->upload_index !== null && $upload->upload_index !== $index && (!$this->input->isInteractive() || !$this->confirm(
-            "Upload {$upload->id} has ANAF upload index {$upload->upload_index}, not {$index}. Did you find this invoice in SPV under {$index}?"
+        if ($previousIndex !== null && $previousIndex !== $index && (!$this->input->isInteractive() || !$this->confirm(
+            "Upload {$upload->id} has ANAF upload index {$previousIndex}, not {$index}. Did you find this invoice in SPV under {$index}?"
         ))) {
             $this->error("Upload {$upload->id} was left as it is.");
 
@@ -176,11 +194,16 @@ class EfacturaReconcileCommand extends Command
             return self::FAILURE;
         }
 
+        if ($upload->isFilingHeld() || $upload->earlier_upload_index !== null) {
+            return $this->notAwaiting($upload);
+        }
+
         $despiteIndex = (bool) $this->option('despite-index');
+        $previousIndex = $upload->observedUploadIndex();
 
         // No --force: an indexed row is never re-sent unattended (--no-interaction refuses).
-        if ($despiteIndex && $upload->upload_index !== null && (!$this->input->isInteractive() || !$this->confirm(
-            "Upload {$upload->id} has ANAF upload index {$upload->upload_index}. "
+        if ($despiteIndex && $previousIndex !== null && (!$this->input->isInteractive() || !$this->confirm(
+            "Upload {$upload->id} has ANAF upload index {$previousIndex}. "
                 .'Did you check SPV under that index and find the invoice is NOT there? If it is filed, it will be filed twice.'
         ))) {
             $this->error("Upload {$upload->id} was left as it is.");
@@ -194,7 +217,7 @@ class EfacturaReconcileCommand extends Command
             $this->error($e->getMessage());
             // Resolving as filed returns it to Processing, which is also how its status is checked again.
             $this->line('Resolve it as filed with that index, which also has its ANAF status checked again:');
-            $index = preg_match(UploadService::UPLOAD_INDEX_PATTERN, (string) $upload->upload_index) === 1 ? $upload->upload_index : '<index_incarcare as shown in SPV>';
+            $index = preg_match(UploadService::UPLOAD_INDEX_PATTERN, (string) $previousIndex) === 1 ? $previousIndex : '<index_incarcare as shown in SPV>';
             $this->line("  php artisan efactura:reconcile --filed={$upload->id} --index={$index}");
             $this->line("  php artisan efactura:status --upload={$upload->id}");
             $this->line('If you checked SPV under that index and the invoice is not there, re-queue it with:');
@@ -217,6 +240,16 @@ class EfacturaReconcileCommand extends Command
     {
         $current = $upload->fresh() ?? $upload;
 
+        if ($current->isFilingHeld() || $current->earlier_upload_index !== null) {
+            $this->error("Upload {$upload->id} requires finance and support review; no CLI reconciliation is permitted.");
+
+            return self::FAILURE;
+        }
+        if ($current->parkedAttemptId() !== null && $current->parkedAttemptId() !== $upload->parkedAttemptId()) {
+            $this->error("Upload {$upload->id} changed since review; inspect the new parked attempt and confirm again.");
+
+            return self::FAILURE;
+        }
         $this->error("Upload {$upload->id} is not awaiting reconciliation (status: {$current->status->value}, reason: "
             .($current->failure_reason->value ?? 'none').', upload index: '.($current->upload_index ?? 'none').').');
 

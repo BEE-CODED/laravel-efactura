@@ -17,6 +17,7 @@ use BeeCoded\EFactura\Events\InvoiceUploaded;
 use BeeCoded\EFactura\Exceptions\DuplicateUploadException;
 use BeeCoded\EFactura\Jobs\ProcessPendingUploads;
 use BeeCoded\EFactura\Jobs\ProcessSingleUpload;
+use BeeCoded\EFactura\Jobs\SweepStaleUploads;
 use BeeCoded\EFactura\Models\EfacturaToken;
 use BeeCoded\EFactura\Models\EfacturaUpload;
 use BeeCoded\EFactura\Services\DownloadService;
@@ -30,11 +31,15 @@ use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Request as Psr7Request;
 use Illuminate\Cache\Events\CacheMissed;
 use Illuminate\Contracts\Filesystem\Filesystem;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\QueryException;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Database\SQLiteConnection;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Queue\MaxAttemptsExceededException;
 use Illuminate\Queue\TimeoutExceededException;
+use Illuminate\Queue\WorkerOptions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
@@ -112,7 +117,7 @@ function makeUblSpy(callable $hook): void
         {
             ($this->hook)();
 
-            return '<Invoice>test</Invoice>';
+            return (new BeeCoded\EFacturaSdk\Services\UblBuilder)->generateInvoiceXml($data);
         }
     };
 
@@ -782,6 +787,10 @@ describe('an upload answer that does not say whether the document was taken in',
             ->failure_reason->toBe(FailureReason::Indeterminate)
             ->upload_index->toBe('ABC123')
             ->and(fn () => $this->uploadService->resolveIndeterminateAsNotFiled($upload->fresh()))->toThrow(InvalidArgumentException::class);
+        expect($this->uploadService->resolveIndeterminateAsFiled($upload->fresh(), '7070'))->toBeTrue();
+        $evidence = DB::table('efactura_filing_references')->where('upload_id', $upload->id)->where('upload_index', 'ABC123');
+        expect((clone $evidence)->exists())->toBeTrue()
+            ->and($evidence->where('kind', 'receipt')->exists())->toBeFalse();
     });
 
     it('still rejects an explicit ExecutionStatus=1 without an index as a validation failure', function () {
@@ -1334,9 +1343,9 @@ describe('dispatching pending uploads', function () {
         Queue::assertNothingPushed();
     });
 
-    it('lets a job with a stale lease send nothing', function () {
+    it('lets the first delayed delivery redeem its republished dispatch exactly once', function () {
         Queue::fake();
-        Http::fake();
+        Http::fake([UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '12345'])]);
         $upload = makePendingUpload();
         $this->uploadService->dispatchPendingUploads($this->token);
         $this->travel(6)->minutes(); // past the first lease
@@ -1345,9 +1354,11 @@ describe('dispatching pending uploads', function () {
 
         app()->call([$stale, 'handle']);
 
-        expect($stale->lease)->not->toBe($current->lease)
-            ->and($upload->fresh()->status)->toBe(UploadStatus::Pending);
-        Http::assertNothingSent();
+        app()->call([$current, 'handle']);
+        expect($stale->dispatchId)->toBe($current->dispatchId)
+            ->and($stale->deliveryId)->not->toBe($current->deliveryId)
+            ->and($upload->fresh()->status)->toBe(UploadStatus::Processing);
+        Http::assertSentCount(1);
     });
 });
 
@@ -1547,14 +1558,14 @@ describe('the XML file of an attempt that was not sent', function () {
 
             public function generateInvoiceXml($data): string
             {
-                // Run A is preparing when run B takes the row and sends it.
+                // A second delivery cannot acquire the preparation that already holds the row.
                 if (++$this->calls === 1) {
                     app(UploadService::class)->processUpload(EfacturaUpload::find($this->upload->id));
 
-                    return '<Invoice>A</Invoice>';
+                    return (new BeeCoded\EFacturaSdk\Services\UblBuilder)->generateInvoiceXml($data).'<!-- first worker -->';
                 }
 
-                return '<Invoice>B</Invoice>';
+                return (new BeeCoded\EFacturaSdk\Services\UblBuilder)->generateInvoiceXml($data).'<!-- second worker -->';
             }
         });
 
@@ -1562,7 +1573,7 @@ describe('the XML file of an attempt that was not sent', function () {
 
         Http::assertSentCount(1);
         expect(Storage::disk('local')->allFiles())->toBe([$upload->fresh()->xml_path])
-            ->and(Storage::disk('local')->get($upload->fresh()->xml_path))->toBe('<Invoice>B</Invoice>');
+            ->and(Storage::disk('local')->get($upload->fresh()->xml_path))->toEndWith('<!-- first worker -->');
     });
 
     it('is kept for an attempt that was sent', function () {
@@ -1591,3 +1602,370 @@ describe('a B2C upload', function () {
             && str_contains($request->url(), 'standard=CN'));
     });
 });
+
+it('recovers five started preparations before a long queue reservation expires', function () {
+    $this->freezeSecond();
+    Event::fake([InvoiceFailed::class]);
+    Http::fake();
+    $upload = $this->uploadService->queueUpload($this->invoice);
+
+    // Drive the real Laravel worker without sharing a queue table with the application's database.
+    config([
+        'database.connections.ownership_queue' => ['driver' => 'sqlite', 'database' => ':memory:'],
+        'queue.connections.ownership_queue' => ['driver' => 'database', 'connection' => 'ownership_queue',
+            'table' => 'jobs', 'queue' => 'efactura', 'retry_after' => 1020, 'after_commit' => false],
+        'efactura.connection' => 'ownership_queue',
+        'efactura.queue' => 'efactura',
+    ]);
+    $schema = DB::connection('ownership_queue')->getSchemaBuilder();
+    $schema->create('jobs', function (Blueprint $table): void {
+        $table->id();
+        $table->string('queue')->index();
+        $table->longText('payload');
+        $table->unsignedTinyInteger('attempts');
+        $table->unsignedInteger('reserved_at')->nullable();
+        $table->unsignedInteger('available_at');
+        $table->unsignedInteger('created_at');
+    });
+    $queue = Queue::connection('ownership_queue');
+    $worker = app('queue.worker');
+    $options = new WorkerOptions(timeout: 360);
+    $acknowledgementLost = false;
+    DB::connection()->beforeExecuting(function (string $query, array $bindings) use (&$acknowledgementLost): void {
+        if (!$acknowledgementLost && str_starts_with(strtolower($query), 'update') && in_array('abandoned', $bindings, true)) {
+            // The first UPDATE committed; Laravel retries the same statement and gets zero affected rows.
+            $acknowledgementLost = true;
+            DB::affectingStatement($query, $bindings);
+        }
+    });
+    $began = 0;
+    $leases = [];
+    // Suspend each real job in XML preparation. Its replacement ticks while it holds the row,
+    // just as when the process disappears and never reports its outcome to the broker.
+    makeUblSpy(function () use ($upload, &$began, &$leases): void {
+        $row = $upload->fresh();
+        expect($row->preparation_owner)->toBeString();
+        $leases[] = $row->preparation_owner;
+        $began++;
+        $this->travel(181)->seconds();
+        app()->call([new ProcessPendingUploads($this->token->cui), 'handle']);
+        // Competing sweep observes the same loss; it must not count it twice.
+        app()->call([new SweepStaleUploads, 'handle']);
+    });
+
+    for ($attempt = 1; $attempt <= UploadService::MAX_TRANSIENT_ATTEMPTS; $attempt++) {
+        if ($attempt === 1) {
+            ProcessSingleUpload::dispatch($upload);
+        } else {
+            $this->artisan('efactura:upload', ['--cui' => $this->token->cui])->assertSuccessful();
+        }
+        $queued = $queue->pop('efactura');
+        expect($queued)->not->toBeNull()->and($queued->attempts())->toBe(1);
+        $worker->process('ownership_queue', $queued, $options);
+        expect($upload->fresh()->status_failures)->toBe($attempt);
+        $this->travel(UploadService::TRANSIENT_RETRY_DELAY + 1)->seconds();
+    }
+
+    expect($acknowledgementLost)->toBeTrue()->and($began)->toBe(5)->and(array_unique($leases))->toHaveCount(5)
+        ->and($upload->fresh())->status->toBe(UploadStatus::Failed)
+        ->failure_reason->toBe(FailureReason::Abandoned);
+    Event::assertDispatchedTimes(InvoiceFailed::class, 1);
+    Http::assertNothingSent();
+});
+
+it('keeps competing delayed deliveries and stale failure callbacks away from an active owner', function () {
+    Queue::fake();
+    Http::fake([UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '5001'])]);
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    app()->call([new ProcessPendingUploads($this->token->cui), 'handle']);
+    $this->travel(320)->seconds();
+    app()->call([new ProcessPendingUploads($this->token->cui), 'handle']);
+    [$earlier, $later] = Queue::pushed(ProcessSingleUpload::class)->all();
+
+    makeUblSpy(function () use ($upload, $earlier, $later): void {
+        app()->call([$later, 'handle']);
+        $later->failed(new TimeoutExceededException('competing delivery timed out'));
+        $earlier->failed(new MaxAttemptsExceededException('broker redelivered while the owner was alive'));
+        expect($upload->fresh()->preparation_owner)->toBe($earlier->deliveryId)
+            ->and($upload->fresh()->status_failures)->toBe(0);
+    });
+
+    app()->call([$earlier, 'handle']);
+    expect($upload->fresh()->status)->toBe(UploadStatus::Processing);
+    Http::assertSentCount(1);
+});
+
+it('preserves a 4.1 timestamp payload without new delivery properties', function () {
+    Http::fake([UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '5002'])]);
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $stamp = now()->addSeconds(300)->toDateTimeString();
+    $upload->update(['next_poll_at' => $stamp]);
+    $prior = (new ProcessSingleUpload($upload, $stamp))->__serialize();
+    unset($prior['dispatchId'], $prior['deliveryId']);
+    $restored = (new ReflectionClass(ProcessSingleUpload::class))->newInstanceWithoutConstructor();
+    $restored->__unserialize($prior);
+
+    app()->call([new ProcessSingleUpload($upload, now()->addMinute()->toDateTimeString()), 'handle']);
+    Http::assertNothingSent();
+    app()->call([$restored, 'handle']);
+    expect($upload->fresh()->upload_index)->toBe('5002');
+    Http::assertSentCount(1);
+});
+
+it('revokes a preparation even when the changed options return to the original values', function () {
+    Queue::fake();
+    Http::fake([UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '6001'])]);
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $this->uploadService->dispatchPendingUploads($this->token);
+    $old = Queue::pushed(ProcessSingleUpload::class)->first();
+    $once = true;
+    makeUblSpy(function () use ($upload, $old, &$once): void {
+        if (!$once) {
+            return;
+        }
+        $once = false;
+        $this->uploadService->queueB2CUpload($this->invoice);
+        expect($upload->fresh()->preparation_owner)->toBeNull();
+        $this->uploadService->queueUpload($this->invoice);
+        $old->failed(new TimeoutExceededException('lost previous preparation'));
+        expect($upload->fresh()->status_failures)->toBe(0);
+    });
+
+    app()->call([$old, 'handle']);
+    Http::assertNothingSent();
+    app()->call([new ProcessSingleUpload($upload->fresh()), 'handle']);
+    expect($upload->fresh()->upload_index)->toBe('6001');
+    Http::assertSentCount(1);
+});
+
+it('prepares from the current grant and an unrelated timestamp cannot charge its expired owner', function () {
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $stale = $upload->fresh()->load('token');
+    $new = EfacturaToken::create([
+        'cui' => '87654321', 'access_token' => 'NEW_OWNER', 'refresh_token' => 'NEW_REFRESH',
+        'expires_at' => now()->addHour(), 'is_active' => true,
+    ]);
+    $this->invoice->update(['cui' => $new->cui]);
+    $this->uploadService->queueUpload($this->invoice);
+    $this->token->delete();
+    Http::fake([UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '6002'])]);
+    makeUblSpy(function () use ($upload): void {
+        $owner = $upload->fresh()->preparation_owner;
+        $this->travel(181)->seconds();
+        $this->uploadService->processUpload($upload->fresh(), now()->addHour()->toDateTimeString());
+        expect($upload->fresh()->preparation_owner)->toBe($owner)
+            ->and($upload->fresh()->status_failures)->toBe(0);
+    });
+
+    $this->uploadService->processUpload($stale);
+    expect($upload->fresh()->upload_index)->toBe('6002');
+    Http::assertSent(fn ($request) => $request->hasHeader('Authorization', 'Bearer NEW_OWNER'));
+    Http::assertSentCount(1);
+});
+
+it('announces the owned job timeout once when its park write lost its acknowledgement', function () {
+    Event::fake([InvoiceFailed::class]);
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $job = new ProcessSingleUpload($upload);
+    $replayed = false;
+    DB::connection()->beforeExecuting(function (string $sql, array $bindings) use (&$replayed) {
+        if (!$replayed && str_starts_with(strtolower($sql), 'update') && in_array('indeterminate', $bindings, true)) {
+            $replayed = true;
+            DB::affectingStatement($sql, $bindings);
+        }
+    });
+    Http::fake([UPLOAD_URL => function () use ($job, $upload) {
+        $job->failed(new TimeoutExceededException('worker timed out waiting for ANAF'));
+        expect($upload->fresh()->failure_reason)->toBe(FailureReason::Indeterminate);
+        $job->failed(new TimeoutExceededException('worker timed out waiting for ANAF'));
+
+        return Http::response(['index_incarcare' => '6601']);
+    }]);
+    app()->call([$job, 'handle']);
+    expect($replayed)->toBeTrue();
+    Event::assertDispatchedTimes(InvoiceFailed::class, 1);
+    Http::assertSentCount(1);
+});
+
+it('does not announce a successor’s identical validation failure as its own', function () {
+    $this->freezeSecond();
+    Event::fake([InvoiceFailed::class]);
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $once = true;
+    makeUblSpy(function () use ($upload, &$once) {
+        if ($once) {
+            $once = false;
+            $this->uploadService->queueB2CUpload($this->invoice);
+            app()->call([new ProcessSingleUpload($upload->fresh()), 'handle']);
+        }
+        throw new InvalidArgumentException('same validation error');
+    });
+    app()->call([new ProcessSingleUpload($upload), 'handle']);
+
+    expect($upload->fresh()->failure_reason)->toBe(FailureReason::Validation);
+    Event::assertDispatchedTimes(InvoiceFailed::class, 1);
+    Http::assertNothingSent();
+});
+
+it('does not park the successor when a stale sweep candidate was replaced before its write', function () {
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $posts = 0;
+    $swept = null;
+    Http::fake([UPLOAD_URL => function () use ($upload, &$posts, &$swept) {
+        if (++$posts === 2) {
+            Fiber::suspend();
+
+            return Http::response(['index_incarcare' => '6603']);
+        }
+        $this->travel(35)->minutes();
+        $successor = null;
+        EfacturaUpload::retrieved(function (EfacturaUpload $stale) use ($upload, &$successor) {
+            if ($successor === null && $stale->id === $upload->id && $stale->status === UploadStatus::Uploading) {
+                $successor = new Fiber(fn () => app()->call([new ProcessSingleUpload($upload->fresh()), 'handle']));
+                $this->uploadService->parkStrandedUploadAsIndeterminate($stale, 'original worker timeout');
+                $parked = $upload->fresh();
+                expect($this->uploadService->acceptIndeterminateResend($parked, $parked->parkedAttemptId()))->toBeTrue();
+                $successor->start();
+            }
+        });
+        $swept = $this->uploadService->sweepStaleUploads(30);
+        expect($upload->fresh()->status)->toBe(UploadStatus::Uploading);
+        $successor->resume();
+
+        return Http::response(['index_incarcare' => '6602']);
+    }]);
+
+    app()->call([new ProcessSingleUpload($upload), 'handle']);
+    expect($swept)->toBe(0)->and($posts)->toBe(2)
+        ->and($upload->fresh()->upload_index)->toBe('6603');
+});
+
+function withLaggingFilingReplica(EfacturaUpload $queued, Closure $scenario): void
+{
+    $previous = DB::getDefaultConnection();
+    $original = DB::connection();
+    if ($original->getDriverName() !== 'sqlite') {
+        test()->markTestSkipped('This split connection uses two independent in-memory SQLite databases.');
+    }
+    config(['database.connections.filing_primary' => ['driver' => 'sqlite', 'database' => ':memory:', 'sticky' => false]]);
+    $writer = DB::connection('filing_primary');
+    $replica = new PDO('sqlite::memory:');
+    try {
+        foreach (['efactura_tokens', (new TestInvoice)->getTable(), 'efactura_uploads', 'efactura_filing_references'] as $table) {
+            $ddl = $original->selectOne('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?', ['table', $table])->sql;
+            $writer->statement($ddl);
+            $replica->exec($ddl);
+            foreach ($original->table($table)->get() as $row) {
+                $writer->table($table)->insert((array) $row);
+            }
+        }
+        $writer->setReadPdo($replica);
+        DB::setDefaultConnection('filing_primary');
+        $upload = EfacturaUpload::query()->useWritePdo()->findOrFail($queued->id);
+        $scenario($upload, $writer, $replica);
+    } finally {
+        DB::setDefaultConnection($previous);
+        DB::purge('filing_primary');
+    }
+}
+
+it('finishes an owned job against the primary when the replica has not seen its claim or outcome', function (bool $refused) {
+    $queued = $this->uploadService->queueUpload($this->invoice);
+    withLaggingFilingReplica($queued, function ($upload, $writer) use ($refused, $queued) {
+        $replays = [];
+        $writer->beforeExecuting(function (string $sql, array $bindings) use ($writer, &$replays) {
+            foreach (['uploading', 'failed'] as $status) {
+                if (!isset($replays[$status]) && str_starts_with(strtolower($sql), 'update')
+                    && in_array($status, $bindings, true) && str_contains($sql, 'xml_path') && str_contains($sql, 'status')) {
+                    $replays[$status] = true;
+                    $writer->affectingStatement($sql, $bindings);
+                }
+            }
+        });
+        Event::fake([InvoiceFailed::class, InvoiceUploaded::class]);
+        Http::fake([UPLOAD_URL => $refused ? Http::response('invalid document', 400)
+            : Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '6610'])]);
+        app()->call([new ProcessSingleUpload($upload), 'handle']);
+
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->hasHeader('Authorization', 'Bearer FRESH_ACCESS'));
+        expect($replays['uploading'] ?? false)->toBeTrue();
+        $row = EfacturaUpload::query()->useWritePdo()->findOrFail($queued->id);
+        if ($refused) {
+            expect($replays['failed'] ?? false)->toBeTrue()->and($row->status)->toBe(UploadStatus::Failed);
+            Event::assertDispatchedTimes(InvoiceFailed::class, 1);
+        } else {
+            expect($row->upload_index)->toBe('6610');
+            Event::assertDispatchedTimes(InvoiceUploaded::class, 1);
+        }
+    });
+})->with([false, true]);
+
+it('uses the primary for a newly parked standalone decision and refuses its stale indexed confirmation', function () {
+    $queued = $this->uploadService->queueUpload($this->invoice);
+    Http::fake([
+        UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '6710']),
+        '*/stareMesaj*' => anafStatus('nok'),
+    ]);
+    app()->call([new ProcessSingleUpload($queued), 'handle']);
+    app(DownloadService::class)->checkStatus($queued->fresh());
+    $parked = $queued->fresh();
+    expect($parked->upload_index)->toBe('6710')->and($parked->parkedAttemptId())->not->toBeNull();
+
+    withLaggingFilingReplica($parked, function ($reviewed, $writer, $replica) {
+        expect(fn () => $this->uploadService->resolveIndeterminateAsNotFiled($reviewed))->toThrow(InvalidArgumentException::class);
+        expect($this->uploadService->acceptIndeterminateResend($reviewed, $reviewed->parkedAttemptId()))->toBeTrue();
+        // Now the replica has replayed the park, but has yet to see its authorized reset.
+        (new SQLiteConnection($replica))->table('efactura_uploads')->insert($reviewed->getAttributes());
+        expect($this->uploadService->resolveIndeterminateAsNotFiled($reviewed))->toBeFalse()
+            ->and($writer->table('efactura_filing_references')->useWritePdo()->where('kind', 'resend')
+                ->where('upload_index', '6710')->count())->toBe(1);
+    });
+    Http::assertSentCount(2);
+});
+
+it('finishes its own preparation after an acquisition acknowledgement loss and ignores an identical delivery', function () {
+    $upload = $this->uploadService->queueUpload($this->invoice);
+    $job = new ProcessSingleUpload($upload);
+    $replayed = false;
+    DB::connection()->beforeExecuting(function (string $sql, array $bindings) use (&$replayed): void {
+        if (!$replayed && str_starts_with(strtolower($sql), 'update') && str_contains($sql, 'preparation_owner')
+            && str_contains($sql, 'next_poll_at') && !str_contains($sql, 'xml_path')) {
+            $replayed = true;
+            DB::affectingStatement($sql, $bindings);
+        }
+    });
+    $preparations = 0;
+    makeUblSpy(function () use ($job, &$preparations) {
+        if (++$preparations === 1) {
+            app()->call([$job, 'handle']);
+        }
+    });
+    Http::fake([UPLOAD_URL => Http::response(['ExecutionStatus' => '0', 'index_incarcare' => '6810'])]);
+    app()->call([$job, 'handle']);
+    $this->travel(4)->minutes();
+    app()->call([new SweepStaleUploads, 'handle']);
+    expect($replayed)->toBeTrue()->and($preparations)->toBe(1)
+        ->and($upload->fresh()->upload_index)->toBe('6810')->and($upload->fresh()->status_failures)->toBe(0);
+    Http::assertSentCount(1);
+});
+
+it('queues the original filing after a morph alias change with lagging upload and grant replicas', function (bool $grantReplicated) {
+    $original = $this->uploadService->queueUpload($this->invoice);
+    $map = Relation::morphMap();
+    try {
+        Relation::morphMap(['filing-test-invoice' => TestInvoice::class]);
+        withLaggingFilingReplica($original, function ($queued, $writer, $replica) use ($grantReplicated) {
+            if ($grantReplicated) {
+                (new SQLiteConnection($replica))->table('efactura_tokens')
+                    ->insert($this->token->getAttributes());
+            }
+            $reused = $this->uploadService->queueB2CUpload($this->invoice);
+            expect($reused->id)->toBe($queued->id)->and($reused->is_b2c)->toBeTrue()
+                ->and($reused->uploadable_type)->toBe('filing-test-invoice')
+                ->and($writer->table('efactura_uploads')->useWritePdo()->count())->toBe(1);
+        });
+    } finally {
+        Relation::morphMap($map, false);
+    }
+})->with([false, true]);

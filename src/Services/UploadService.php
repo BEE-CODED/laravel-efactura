@@ -16,7 +16,6 @@ use BeeCoded\EFactura\Enums\FailureReason;
 use BeeCoded\EFactura\Enums\UploadStatus;
 use BeeCoded\EFactura\Events\InvoiceFailed;
 use BeeCoded\EFactura\Events\InvoiceRateLimited;
-use BeeCoded\EFactura\Events\InvoiceUploaded;
 use BeeCoded\EFactura\Exceptions\DuplicateUploadException;
 use BeeCoded\EFactura\Exceptions\PipelineTablesDisabledException;
 use BeeCoded\EFactura\Jobs\ProcessSingleUpload;
@@ -31,6 +30,8 @@ use BeeCoded\EFacturaSdk\Exceptions\EFacturaException;
 use BeeCoded\EFacturaSdk\Facades\UblBuilder;
 use BeeCoded\EFacturaSdk\Services\RateLimiter;
 use BeeCoded\EFacturaSdk\Support\UploadOutcome;
+use BeeCoded\EFacturaSdk\Support\Validators\VatNumberValidator;
+use Illuminate\Database\DeadlockException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -39,6 +40,7 @@ use Illuminate\Queue\TimeoutExceededException;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Ramsey\Uuid\Uuid;
 
 class UploadService
 {
@@ -53,12 +55,16 @@ class UploadService
     /** Failures without a send that end an upload as Failed/abandoned. */
     public const MAX_TRANSIENT_ATTEMPTS = 5;
 
-    /** How long a dispatch reserves a row for its job (next_poll_at holds the lease). */
-    private const LEASE_SECONDS = 300;
+    /** Republish an unstarted delivery after five minutes, retaining its dispatch identity. */
+    private const REDISPATCH_SECONDS = 300;
+
+    /** A started preparation has the job's 120 seconds plus a margin to record its result. */
+    private const PREPARATION_SECONDS = 180;
 
     public function __construct(
         protected TokenService $tokenService,
         private readonly RateLimiter $rateLimiter,
+        private readonly FilingReferenceService $references = new FilingReferenceService,
     ) {}
 
     /**
@@ -177,6 +183,9 @@ class UploadService
         $existing = $this->findExistingUpload($model);
 
         if ($existing) {
+            // A company transfer must lock its grants before any upload update, including a
+            // morph alias correction inside the caller’s transaction.
+            $existing = $this->reuseExistingUpload($existing, $token->id, $attributes);
             $type = $this->morphTypes($model)[0];
 
             // A row stored under the class name before the app added a morph map takes the alias, so morphOne finds it.
@@ -185,7 +194,7 @@ class UploadService
                 $existing->refresh();
             }
 
-            return $this->reuseExistingUpload($existing, $token->id, $attributes);
+            return $existing;
         }
 
         try {
@@ -217,9 +226,26 @@ class UploadService
             // record"; @throws DuplicateUploadException only), so callers written to that
             // contract do not catch it.
             $winner = $this->findExistingUpload($model);
+            if ($winner === null) {
+                $winner = $this->findExistingUpload($model, currentRead: true);
+                if ($winner === null) {
+                    throw $e; // A different uniqueness constraint failed.
+                }
 
-            if (!$winner) {
-                throw $e; // Not our uniqueness constraint — do not swallow it.
+                // InnoDB can retain the unique-key and destination FK locks after a failed
+                // INSERT rolls back to its savepoint. This current read also locks the winner.
+                // Restart the caller's snapshot before a transfer or recycle locks its grants.
+                if ($winner->getConnection()->transactionLevel() > 0) {
+                    $this->ensureFilingCanBeRequeued($winner);
+                    if ($winner->isFailed() || ($winner->isPending() && $winner->efactura_token_id !== $token->id)) {
+                        throw new DeadlockException("Concurrent admission of upload {$winner->id} requires a fresh transaction to lock its issuer grants.", 40001, $e);
+                    }
+
+                    // A no-op UPDATE cannot make the locked row visible to a snapshot refresh.
+                    if ($winner->isPending() && $this->conflictingOptions($winner, $attributes) === []) {
+                        return $winner;
+                    }
+                }
             }
 
             return $this->reuseExistingUpload($winner, $token->id, $attributes);
@@ -231,10 +257,12 @@ class UploadService
      * are looked up: missing one would insert a second row (the unique index sees two
      * different types) and file the invoice twice.
      */
-    private function findExistingUpload(EFacturaUploadableInterface $model): ?EfacturaUpload
+    private function findExistingUpload(EFacturaUploadableInterface $model, bool $currentRead = false): ?EfacturaUpload
     {
         return EfacturaUpload::whereIn('uploadable_type', $this->morphTypes($model))
-            ->where('uploadable_id', $model->getKey())
+            ->where('uploadable_id', $model->getKey())->useWritePdo()
+            // The caller's repeatable-read snapshot may predate the winning insert.
+            ->when($currentRead, fn (Builder $row) => $row->lockForUpdate())
             ->first();
     }
 
@@ -272,9 +300,7 @@ class UploadService
      */
     private function reuseUpload(EfacturaUpload $existing, int $tokenId, array $attributes, bool $reread): EfacturaUpload
     {
-        if ($existing->failure_reason?->needsReconciliation()) {
-            throw DuplicateUploadException::indeterminate($existing);
-        }
+        $this->ensureFilingCanBeRequeued($existing);
 
         // Anything not failed is in flight, already filed, or waiting out a rate limit.
         // The row cannot be recycled — but the requested options must not be silently
@@ -283,7 +309,7 @@ class UploadService
         // and the invoice was then filed to ANAF in the wrong mode. Same for standard
         // (UBL vs CII), extern and self_billed.
         if (!$existing->isFailed()) {
-            return $this->reuseInFlightUpload($existing, $tokenId, $attributes);
+            return $this->reuseInFlightUpload($existing, $tokenId, $attributes, $reread);
         }
 
         // A failed upload is provably not filed (indeterminate is excluded above), so
@@ -296,26 +322,50 @@ class UploadService
         //
         // Guarded on the state just read: a worker may re-drive or re-classify the row in
         // between, and resetting an in-flight row to Pending would file it twice.
-        $recycled = EfacturaUpload::where('id', $existing->id)
-            ->where('status', UploadStatus::Failed)
-            ->where('failure_reason', $existing->failure_reason)
-            ->update([
+        $recycled = $existing->getConnection()->transaction(function () use ($existing, $attributes, $tokenId) {
+            // Recycling old evidence and receipt assignment serialize under the same issuer.
+            // A company change also takes the destination grant before touching its upload FK.
+            $grants = EfacturaToken::whereKey([$existing->efactura_token_id, $tokenId])
+                ->orderBy('id')->lockForUpdate()->get(['id', 'cui'])->keyBy('id');
+            $original = $grants->get($existing->efactura_token_id);
+            if ($original === null || !$grants->has($tokenId)) {
+                return false;
+            }
+            $guard = EfacturaUpload::whereKey($existing->id)
+                ->where('efactura_token_id', $original->id)->where('status', UploadStatus::Failed)
+                ->where('failure_reason', $existing->failure_reason)
+                ->whereNull('conflicting_upload_index')->whereNull('earlier_upload_index');
+            $current = (clone $guard)->lockForUpdate()->first();
+            if ($current === null) {
+                return false;
+            }
+            $this->references->retain($current, 'recycled', $original->cui);
+
+            return $guard->update([
                 'efactura_token_id' => $tokenId,
                 'status' => UploadStatus::Pending,
+                'upload_index_origin' => null,
+                'conflicting_upload_index' => null,
                 'failure_reason' => null,
                 'errors' => null,
                 'upload_index' => null,
+                'xml_disk' => null,
+                'xml_path' => null,
                 'download_id' => null,
                 'response_path' => null,
+                'response_disk' => null,
                 'response_verification' => null,
                 'uploaded_at' => null,
                 'processed_at' => null,
                 'response_attempts' => 0,
                 'response_failed_at' => null,
                 'status_failures' => 0,
+                'dispatch_id' => null,
+                'preparation_owner' => null,
                 'next_poll_at' => null,
                 ...$attributes,
             ]) > 0;
+        });
 
         if (!$recycled) {
             if ($reread) {
@@ -330,6 +380,16 @@ class UploadService
         }
 
         return $existing->refresh();
+    }
+
+    private function ensureFilingCanBeRequeued(EfacturaUpload $existing): void
+    {
+        if ($existing->isFilingHeld() || $existing->earlier_upload_index !== null) {
+            throw new DuplicateUploadException("Upload {$existing->id} has disputed or multiple filing references; contact support.", $existing);
+        }
+        if ($existing->failure_reason?->needsReconciliation()) {
+            throw DuplicateUploadException::indeterminate($existing);
+        }
     }
 
     /**
@@ -348,17 +408,23 @@ class UploadService
      *
      * @throws DuplicateUploadException
      */
-    private function reuseInFlightUpload(EfacturaUpload $existing, int $tokenId, array $attributes): EfacturaUpload
+    private function reuseInFlightUpload(EfacturaUpload $existing, int $tokenId, array $attributes, bool $reread): EfacturaUpload
     {
         $attributes = [...$attributes, 'efactura_token_id' => $tokenId];
 
         if ($existing->isPending()) {
-            // Guarded: a worker may claim the row between the check above and this write,
-            // and we must never rewrite the mode of a document already going to ANAF. A worker
-            // preparing the old options then loses its claim.
-            $applied = EfacturaUpload::where('id', $existing->id)
-                ->where('status', UploadStatus::Pending)
-                ->update($attributes) > 0;
+            $originalToken = $existing->efactura_token_id;
+            if ($originalToken === $tokenId) {
+                $applied = $this->updatePendingOptions($existing, $attributes);
+            } else {
+                $applied = $existing->getConnection()->transaction(function () use ($existing, $originalToken, $tokenId, $attributes) {
+                    // Updating the upload FK would otherwise take the upload before its
+                    // destination grant, inverting the order used to assign a filing reference.
+                    $grants = EfacturaToken::whereKey([$originalToken, $tokenId])->orderBy('id')->lockForUpdate()->get(['id']);
+
+                    return $grants->count() === 2 && $this->updatePendingOptions($existing, $attributes);
+                }, attempts: 3);
+            }
 
             if ($applied) {
                 return $existing->refresh();
@@ -368,7 +434,8 @@ class UploadService
             $existing->refresh();
 
             // Failed meanwhile (its job refused the old data): decide again, as for a row read as Failed.
-            if ($existing->isFailed()) {
+            if ($existing->isFailed() || $existing->isFilingHeld() || $existing->earlier_upload_index !== null
+                || (!$reread && $existing->isPending() && $existing->efactura_token_id !== $originalToken)) {
                 return $this->reuseUpload($existing, $tokenId, $attributes, reread: true);
             }
         }
@@ -386,6 +453,27 @@ class UploadService
         }
 
         return $existing;
+    }
+
+    /** @param array<string, mixed> $attributes */
+    private function updatePendingOptions(EfacturaUpload $existing, array $attributes): bool
+    {
+        $pending = EfacturaUpload::whereKey($existing->id)->pending()->where('efactura_token_id', $existing->efactura_token_id)
+            ->whereNull('conflicting_upload_index')->whereNull('earlier_upload_index');
+        if ((clone $pending)
+            ->where(fn (Builder $row) => $row->whereNull('preparation_owner')->orWhere(fn (Builder $same) => $same->where($attributes)))
+            ->update($attributes) > 0) {
+            return true;
+        }
+
+        // A worker preparing different options must lose every outcome, including a local validation failure.
+        return $pending->whereNotNull('preparation_owner')
+            ->where(function (Builder $row) use ($attributes): void {
+                foreach ($attributes as $field => $value) {
+                    $row->orWhere($field, '!=', $value);
+                }
+            })
+            ->update([...$attributes, 'preparation_owner' => null, 'dispatch_id' => null, 'next_poll_at' => null]) > 0;
     }
 
     /**
@@ -431,19 +519,54 @@ class UploadService
     public function processUpload(EfacturaUpload $upload, ?string $lease = null): void
     {
         PipelineTablesDisabledException::throwIfDisabled();
+        if ($lease === null) {
+            // Inline processing has no broker or batch dispatcher to recover the preceding run.
+            $this->recoverExpiredPreparation($upload);
+        }
+        $owner = $lease === null ? (string) Str::uuid() : $this->timestampOwner($upload, $lease);
+        $this->processDelivery($upload, $lease, null, $owner);
+    }
 
-        // Cheap pre-check so we neither prepare nor overwrite a row somebody else owns.
-        // The AUTHORITATIVE gate is still the atomic claim, taken below.
-        if (!$this->pendingRow($upload, $lease)->exists()) {
-            return;
+    /** Pair a direct 4.1 processUpload()/jobFailed() call using its explicit timestamp. */
+    private function timestampOwner(EfacturaUpload $upload, string $lease): string
+    {
+        return (string) Uuid::uuid5(Uuid::NAMESPACE_URL, "efactura:{$upload->getKey()}:{$lease}");
+    }
+
+    /** @internal A delivery may prepare the document once; only its own result can release or transmit it. */
+    public function processDelivery(EfacturaUpload $upload, ?string $lease, ?string $dispatchId, string $owner): void
+    {
+        PipelineTablesDisabledException::throwIfDisabled();
+
+        $ready = EfacturaUpload::whereKey($upload->getKey())->pending()->whereNull('preparation_owner')
+            ->whereNull('conflicting_upload_index')->whereNull('earlier_upload_index');
+        if ($dispatchId !== null) {
+            $ready->where('dispatch_id', $dispatchId);
+        } elseif ($lease !== null) {
+            // Callers of the public 4.1 API reserve and redeem an exact next_poll_at timestamp.
+            $ready->where('next_poll_at', $lease);
+        } else {
+            $ready->awaitingDispatch();
         }
 
-        // uploadable loads inside the preparation try: a class that no longer exists fails the row, not the run.
-        $upload->loadMissing('token');
+        // Redemption consumes the waiting dispatch. While preparing, its slot identifies
+        // this acquisition, so a replayed UPDATE and a second run of the same queue payload
+        // (which shares $owner) can be distinguished without starting another preparation.
+        $acquisition = (string) Str::uuid();
+        $ready->update([
+            'preparation_owner' => $owner, 'dispatch_id' => $acquisition,
+            'next_poll_at' => now()->addSeconds(self::PREPARATION_SECONDS),
+        ]);
+        $snapshot = $this->preparingRow($upload, $owner, $acquisition)->useWritePdo()->first();
+        if (!$snapshot) {
+            return;
+        }
+        $upload->setRawAttributes($snapshot->getAttributes(), true)->unsetRelations();
+        $upload->setRelation('token', $upload->token()->useWritePdo()->first());
 
         if (!$upload->token) {
             Log::error('EFactura: Upload has no associated token', ['upload_id' => $upload->id]);
-            $this->markUploadAsFailed($this->pendingRow($upload, $lease), $upload, ['No associated token found for upload'], FailureReason::Configuration);
+            $this->markUploadAsFailed($this->preparingRow($upload, $owner), $upload, ['No associated token found for upload'], FailureReason::Configuration);
 
             return;
         }
@@ -452,7 +575,7 @@ class UploadService
         // hand the lease back, so the first dispatch after the pause takes the row at once.
         if ($this->tokenService->refreshCooldownSeconds($upload->token) > 0) {
             Log::info('EFactura: The grant is paused, upload waits', ['upload_id' => $upload->id]);
-            $this->retryLater($upload, $this->pendingRow($upload, $lease), false, null);
+            $this->retryLater($upload, $this->preparingRow($upload, $owner), false, null);
 
             return;
         }
@@ -465,7 +588,7 @@ class UploadService
                     'upload_id' => $upload->id,
                     'resets_in' => $quota['resetsIn'],
                 ]);
-                $this->retryLater($upload, $this->pendingRow($upload, $lease), false, FailureReason::RateLimited, waitSeconds: $quota['resetsIn']);
+                $this->retryLater($upload, $this->preparingRow($upload, $owner), false, FailureReason::RateLimited, waitSeconds: $quota['resetsIn']);
 
                 return;
             }
@@ -476,11 +599,11 @@ class UploadService
         // broken model is the author's data problem: terminal, no point retrying. A
         // database error is transient.
         try {
-            $model = $upload->uploadable;
+            $model = $upload->uploadable()->useWritePdo()->first();
 
             if (!$model instanceof EFacturaUploadableInterface) {
                 $this->markUploadAsFailed(
-                    $this->pendingRow($upload, $lease),
+                    $this->preparingRow($upload, $owner),
                     $upload,
                     ['Uploadable model must implement EFacturaUploadableInterface'],
                     FailureReason::Configuration,
@@ -490,6 +613,12 @@ class UploadService
             }
 
             $xml = $this->generateXml($model);
+            $issuer = $upload->token->cui;
+            // A self-billed document may be filed under the buyer's grant. Its consumer
+            // chooses the filing party independently of the UBL supplier party.
+            if (VatNumberValidator::canonical($model->getEfacturaCui()) !== $issuer) {
+                throw new \InvalidArgumentException("The invoice filing CUI does not match the stored ANAF grant for CUI {$issuer}.");
+            }
 
             $uploadOptions = new UploadOptionsData(
                 standard: StandardType::from($upload->standard),
@@ -505,7 +634,7 @@ class UploadService
                 'error' => $e->getMessage(),
             ]);
 
-            $this->retryLater($upload, $this->pendingRow($upload, $lease), false, FailureReason::Transient, $this->errorText($e));
+            $this->retryLater($upload, $this->preparingRow($upload, $owner), false, FailureReason::Transient, $this->errorText($e));
 
             return;
         } catch (\Throwable $e) {
@@ -516,13 +645,14 @@ class UploadService
             ]);
 
             // The author's own data error: its message is what they need to fix it.
-            $this->markUploadAsFailed($this->pendingRow($upload, $lease), $upload, [$e->getMessage()], FailureReason::Validation);
+            $this->markUploadAsFailed($this->preparingRow($upload, $owner), $upload, [$e->getMessage()], FailureReason::Validation);
 
             return;
         }
 
         // Storage is not the invoice's fault: retried, not recorded as a rejection.
         try {
+            $xmlDisk = config('efactura.storage.disk', 'local');
             $xmlPath = $this->storeXml($upload, $xml);
         } catch (\Throwable $e) {
             Log::error('EFactura: Upload XML could not be stored, will retry', [
@@ -531,7 +661,7 @@ class UploadService
                 'error' => $e->getMessage(),
             ]);
 
-            $this->retryLater($upload, $this->pendingRow($upload, $lease), false, FailureReason::Transient, $this->errorText($e));
+            $this->retryLater($upload, $this->preparingRow($upload, $owner), false, FailureReason::Transient, $this->errorText($e));
 
             return;
         }
@@ -539,18 +669,30 @@ class UploadService
         // PHASE 2 — transmission. From here on, a failure's CLASSIFICATION depends on
         // whether it proves the document never entered ANAF's pipeline.
         try {
-            $claimed = $this->claimForTransmission($upload, $xmlPath, $lease);
+            $upload->setRelation('token', $upload->token()->useWritePdo()->first());
+            $cooldown = $upload->token ? $this->tokenService->refreshCooldownSeconds($upload->token) : 0;
+            if (!$upload->token || !$upload->token->is_active || $cooldown > 0) {
+                $error = $cooldown > 0
+                    ? "EFactura: the grant for CUI {$upload->token->cui} is paused for {$cooldown} more seconds."
+                    : __('efactura::messages.local_failure', ['class' => 'RuntimeException']);
+                $this->retryLater($upload, $this->preparingRow($upload, $owner), false, null, $error);
+                $this->deleteUnsentXml($upload, $xmlDisk, $xmlPath);
+
+                return;
+            }
+
+            $claimed = $this->claimForTransmission($upload, $xmlDisk, $xmlPath, $issuer, $owner, $lease);
         } catch (\Throwable $e) {
             // Kept while the row names it: a claim that committed before its error was reported.
-            rescue(fn () => $this->deleteUnsentXml($upload, $xmlPath), report: false);
+            rescue(fn () => $this->deleteUnsentXml($upload, $xmlDisk, $xmlPath), report: false);
 
             throw $e;
         }
 
         if (!$claimed) {
-            $this->deleteUnsentXml($upload, $xmlPath);
+            $this->deleteUnsentXml($upload, $xmlDisk, $xmlPath);
             // A re-queue changed the options or the company: give the lease back so the next dispatch reads them.
-            $this->retryLater($upload, $this->pendingRow($upload, $lease), false, null);
+            $this->retryLater($upload, $this->preparingRow($upload, $owner), false, null);
 
             return;
         }
@@ -568,18 +710,20 @@ class UploadService
      * failure_reason into Processing/Completed. The claim is taken only with the options
      * this run read and is about to send.
      */
-    private function claimForTransmission(EfacturaUpload $upload, string $xmlPath, ?string $lease): bool
+    private function claimForTransmission(EfacturaUpload $upload, string $xmlDisk, string $xmlPath, string $issuer, string $owner, ?string $lease): bool
     {
         $data = [
             'status' => UploadStatus::Uploading,
             'xml_path' => $xmlPath,
+            'xml_disk' => $xmlDisk,
+            'transmission_attempt_id' => (string) Str::uuid(),
             'failure_reason' => null,
             'errors' => null,
             // The lease that claimed it: an older job's failed() then leaves this attempt alone.
             'next_poll_at' => $lease,
         ];
 
-        $claimed = $this->pendingRow($upload, $lease)
+        $claimed = $this->preparingRow($upload, $owner)
             // A re-queue that changed the options or the company's token while the document
             // was prepared makes the claim fail, and the next attempt reads them afresh.
             ->where('standard', $upload->standard)
@@ -587,10 +731,12 @@ class UploadService
             ->where('is_self_billed', $upload->is_self_billed)
             ->where('is_b2c', $upload->is_b2c)
             ->where('efactura_token_id', $upload->efactura_token_id)
+            ->whereHas('token', fn (Builder $token) => $token->where('is_active', true)->where('cui', $issuer))
             ->update($data) > 0
             // Laravel re-runs a claim whose connection failed after its commit; the re-run matches
-            // nothing. The ULID path is this run's alone, so a match proves the claim is ours.
-            || EfacturaUpload::whereKey($upload->getKey())->where('status', UploadStatus::Uploading)->where('xml_path', $xmlPath)->exists();
+            // nothing. Only this run could have written this transmission attempt ID.
+            || EfacturaUpload::whereKey($upload->getKey())->where('status', UploadStatus::Uploading)
+                ->where('transmission_attempt_id', $data['transmission_attempt_id'])->useWritePdo()->exists();
 
         if (!$claimed) {
             return false;
@@ -603,24 +749,31 @@ class UploadService
         return true;
     }
 
-    /**
-     * The row while it is Pending and this run may work it: holding $lease, or due when
-     * there is none. Never guarded on xml_path, which a Pending row does not own.
-     */
-    private function pendingRow(EfacturaUpload $upload, ?string $lease): Builder
+    /** @return Builder<EfacturaUpload> */
+    private function preparingRow(EfacturaUpload $upload, string $owner, ?string $acquisition = null): Builder
     {
-        $row = EfacturaUpload::whereKey($upload->getKey());
+        return EfacturaUpload::whereKey($upload->getKey())->pending()->where('preparation_owner', $owner)
+            ->where('dispatch_id', $acquisition ?? $upload->dispatch_id)
+            ->whereNull('conflicting_upload_index')->whereNull('earlier_upload_index');
+    }
 
-        return $lease === null
-            ? $row->awaitingDispatch()
-            : $row->where('status', UploadStatus::Pending)->where('next_poll_at', $lease);
+    private function recoverExpiredPreparation(EfacturaUpload $upload): bool
+    {
+        $owner = $upload->preparation_owner;
+        if ($owner === null) {
+            return false;
+        }
+
+        return $this->retryLater($upload, $this->preparingRow($upload, $owner)->where('next_poll_at', '<=', now()), false,
+            FailureReason::Transient, 'The upload worker stopped during preparation before anything was sent.');
     }
 
     /** The row while this run's attempt holds it in Uploading. */
     private function uploadingRow(EfacturaUpload $upload): Builder
     {
         return EfacturaUpload::whereKey($upload->getKey())
-            ->where('status', UploadStatus::Uploading)
+            ->where('status', UploadStatus::Uploading)->whereNull('conflicting_upload_index')
+            ->where('xml_disk', $upload->xml_disk)
             ->where('xml_path', $upload->xml_path);
     }
 
@@ -630,7 +783,9 @@ class UploadService
      */
     private function attemptRow(EfacturaUpload $upload): Builder
     {
-        return EfacturaUpload::whereKey($upload->getKey())
+        return EfacturaUpload::whereKey($upload->getKey())->whereNull('conflicting_upload_index')
+            ->whereNull('upload_index_origin')->where('transmission_attempt_id', $upload->transmission_attempt_id)
+            ->where('xml_disk', $upload->xml_disk)
             ->where('xml_path', $upload->xml_path)
             ->where(fn (Builder $state) => $state->where('status', UploadStatus::Uploading)
                 ->orWhere(fn (Builder $parked) => $parked
@@ -754,12 +909,17 @@ class UploadService
             ? [$this->errorText($thrown)]
             : array_values(array_filter($response->errors ?? [], fn (string $error): bool => trim($error) !== ''));
 
+        $parked = ['failure_outcome_id' => (string) Str::uuid()];
+        if ($index !== null && $index !== '' && mb_strlen($index) <= 255) {
+            $parked['upload_index'] = $index;
+        }
+
         $this->writeOutcome($upload, fn () => $this->markUploadAsFailed(
             $this->uploadingRow($upload),
             $upload,
             [__($thrown !== null ? 'efactura::messages.upload_outcome_no_answer' : 'efactura::messages.upload_outcome_unknown'), ...$detail],
             FailureReason::Indeterminate,
-            $index !== null && $index !== '' && mb_strlen($index) <= 255 ? ['upload_index' => $index] : [],
+            $parked,
         ));
     }
 
@@ -790,7 +950,7 @@ class UploadService
      */
     private function holds(EfacturaUpload $upload, array $data): bool
     {
-        $row = rescue(fn () => EfacturaUpload::whereKey($upload->getKey())->first(), report: false);
+        $row = rescue(fn () => EfacturaUpload::whereKey($upload->getKey())->useWritePdo()->first(), report: false);
         // Compared as cast, so a microsecond now() equals the stored second.
         $written = (new EfacturaUpload)->forceFill($data);
 
@@ -801,7 +961,7 @@ class UploadService
     /**
      * Hand an upload that was not sent back to Pending, with when it is due again.
      *
-     * $row is the guard this run holds the row by: pendingRow() before the claim, or
+     * $row is the guard this run holds the row by: preparingRow() before the claim, or
      * uploadingRow() after it ($attempt), when this attempt's XML is also released. A
      * write that does not land (another run moved the row) changes nothing and fires
      * nothing.
@@ -823,7 +983,8 @@ class UploadService
         int $waitSeconds = 0,
     ): bool {
         $xmlPath = $upload->xml_path;
-        $released = $attempt ? ['status' => UploadStatus::Pending, 'xml_path' => null] : [];
+        $xmlDisk = $upload->xml_disk ?? config('efactura.storage.disk', 'local');
+        $released = ['preparation_owner' => null, 'dispatch_id' => null, ...($attempt ? ['status' => UploadStatus::Pending, 'xml_path' => null, 'xml_disk' => null, 'failure_outcome_id' => (string) Str::uuid()] : [])];
 
         $data = [...$released, ...match ($reason) {
             null => ['next_poll_at' => null],
@@ -843,9 +1004,12 @@ class UploadService
                 $upload,
                 [$error ?? 'The upload failed '.self::MAX_TRANSIENT_ATTEMPTS.' times before it was sent.'],
                 FailureReason::Abandoned,
-                [...($attempt ? ['xml_path' => null] : []), 'status_failures' => self::MAX_TRANSIENT_ATTEMPTS],
+                [
+                    ...($attempt ? ['xml_path' => null, 'xml_disk' => null] : []),
+                    'status_failures' => self::MAX_TRANSIENT_ATTEMPTS,
+                ],
             )) {
-                $this->deleteUnsentXml($upload, $attempt ? $xmlPath : null);
+                $this->deleteUnsentXml($upload, $xmlDisk, $attempt ? $xmlPath : null);
 
                 return true;
             }
@@ -864,7 +1028,7 @@ class UploadService
         $upload->forceFill($data)->syncOriginalAttributes(array_keys($data));
 
         if ($attempt) {
-            $this->deleteUnsentXml($upload, $xmlPath);
+            $this->deleteUnsentXml($upload, $xmlDisk, $xmlPath);
         }
 
         // Only a refusal of this attempt is announced: the quota pre-check sent nothing.
@@ -892,14 +1056,20 @@ class UploadService
      *
      * Kept while the row names it: that row's claim committed, and failed() parks it.
      */
-    private function deleteUnsentXml(EfacturaUpload $upload, ?string $path): void
+    private function deleteUnsentXml(EfacturaUpload $upload, string $disk, ?string $path): void
     {
         // A failed read keeps the file.
-        if ($path === null || rescue(fn () => EfacturaUpload::whereKey($upload->getKey())->value('xml_path') === $path, true, report: false)) {
+        if ($path === null || rescue(function () use ($upload, $disk, $path): bool {
+            $current = EfacturaUpload::whereKey($upload->getKey())->useWritePdo()->first(['xml_path', 'xml_disk']);
+
+            return ($current?->xml_path === $path && ($current->xml_disk ?? config('efactura.storage.disk', 'local')) === $disk)
+                || $upload->getConnection()->table('efactura_filing_references')
+                    ->where('upload_id', $upload->id)->where('xml_disk', $disk)->where('xml_path', $path)->useWritePdo()->exists();
+        }, true, report: false)) {
             return;
         }
 
-        rescue(fn () => Storage::disk(config('efactura.storage.disk', 'local'))->delete($path));
+        rescue(fn () => Storage::disk($disk)->delete($path));
     }
 
     /**
@@ -914,7 +1084,11 @@ class UploadService
     {
         $data = [
             'status' => UploadStatus::Processing,
+            'dispatch_id' => null,
+            'preparation_owner' => null,
             'upload_index' => $index,
+            'upload_index_origin' => EfacturaUpload::INDEX_RECEIPT,
+            'conflicting_upload_index' => null,
             'uploaded_at' => now(),
             'status_failures' => 0,
             'next_poll_at' => null,
@@ -923,35 +1097,7 @@ class UploadService
             'processed_at' => null,
         ];
 
-        try {
-            $written = $this->attemptRow($upload)->update($data) > 0;
-        } catch (\Throwable $e) {
-            // A failing log handler must not cost the retry that keeps the index.
-            rescue(fn () => Log::critical('EFactura: Could not record the upload index ANAF assigned, writing it again', [
-                'upload_id' => $upload->id,
-                'upload_index' => $index,
-                'exception' => $e::class,
-            ]), report: false);
-
-            $written = $this->attemptRow($upload)->update($data) > 0;
-        }
-
-        $written = $written || EfacturaUpload::whereKey($upload->getKey())
-            ->where('status', UploadStatus::Processing)
-            ->where('upload_index', $index)
-            ->exists();
-
-        if (!$written) {
-            Log::critical('EFactura: The upload index ANAF assigned was not recorded: the row was moved meanwhile', [
-                'upload_id' => $upload->id,
-                'upload_index' => $index,
-            ]);
-
-            return;
-        }
-
-        $upload->forceFill($data)->syncOriginalAttributes(array_keys($data));
-        rescue(fn () => event(new InvoiceUploaded($upload)));
+        $this->writeOutcome($upload, fn () => $this->references->assign($upload, $this->attemptRow($upload), $index, $data, receipt: true));
     }
 
     /**
@@ -974,6 +1120,10 @@ class UploadService
         $data = [
             'status' => UploadStatus::Failed,
             'failure_reason' => $reason,
+            'failure_outcome_id' => (string) Str::uuid(),
+            'dispatch_id' => null,
+            'preparation_owner' => null,
+            'next_poll_at' => null,
             'errors' => $errors,
             'processed_at' => now(),
             ...$also,
@@ -984,7 +1134,7 @@ class UploadService
         }
 
         $upload->forceFill($data)->syncOriginalAttributes(array_keys($data));
-        rescue(fn () => event(new InvoiceFailed($upload, $errors)));
+        $upload->getConnection()->afterCommit(fn () => rescue(fn () => event(new InvoiceFailed($upload, $errors))));
 
         return true;
     }
@@ -994,7 +1144,7 @@ class UploadService
      *
      * An Uploading row may have reached ANAF, so it is parked for reconciliation, never sent
      * again. A Pending row sent nothing, so it counts as one transient attempt. Both are
-     * guarded by $lease, so a job whose processUpload() already recorded an outcome counts
+     * guarded by the legacy timestamp, so a callback after a recorded outcome counts
      * nothing more, and an older job never parks the attempt a newer job's lease claimed.
      *
      * A redelivered copy (MaxAttemptsExceededException, not a timeout) means the first run's
@@ -1004,25 +1154,50 @@ class UploadService
      */
     public function jobFailed(EfacturaUpload $upload, ?string $lease, \Throwable $e): void
     {
-        Log::error('EFactura: Upload job failed', [
-            'upload_id' => $upload->id,
-            'exception' => $e::class,
-            'error' => $e->getMessage(),
-        ]);
+        if ($lease !== null) {
+            $owner = $this->timestampOwner($upload, $lease);
+            if (EfacturaUpload::whereKey($upload->getKey())->where('preparation_owner', $owner)->useWritePdo()->exists()) {
+                $this->deliveryFailed($upload, $owner, $e);
 
+                return;
+            }
+        }
+        // Historical callback API: it can also act on a legacy row with no new delivery owner.
+        $legacy = EfacturaUpload::whereKey($upload->getKey())->whereNull('conflicting_upload_index')->whereNull('preparation_owner')->whereNull('dispatch_id');
+        $pending = (clone $legacy)->pending();
+        if ($lease !== null) {
+            $legacy->where('next_poll_at', $lease);
+            $pending->where('next_poll_at', $lease);
+        } else {
+            $pending->awaitingDispatch();
+        }
         if ($e instanceof MaxAttemptsExceededException && !$e instanceof TimeoutExceededException) {
             if ($lease !== null) {
-                $this->retryLater($upload, $this->pendingRow($upload, $lease), false, FailureReason::Transient, 'The upload job stopped before it recorded an outcome.');
+                $this->retryLater($upload, $pending, false, FailureReason::Transient, 'The upload job stopped before it recorded an outcome.');
             }
 
             return;
         }
+        $this->recordDeliveryFailure($upload, $legacy, $pending, $e);
+    }
 
-        if ($this->parkStrandedUploadAsIndeterminate($upload, 'Upload job died mid-flight: '.$this->errorText($e), $lease)) {
+    /** @internal A duplicate reservation does not prove that the original worker has stopped. */
+    public function deliveryFailed(EfacturaUpload $upload, string $owner, \Throwable $e): void
+    {
+        if ($e instanceof MaxAttemptsExceededException && !$e instanceof TimeoutExceededException) {
             return;
         }
 
-        $this->retryLater($upload, $this->pendingRow($upload, $lease), false, FailureReason::Transient, $this->errorText($e));
+        $row = EfacturaUpload::whereKey($upload->getKey())->whereNull('conflicting_upload_index')->where('preparation_owner', $owner);
+        $this->recordDeliveryFailure($upload, $row, (clone $row)->pending(), $e);
+    }
+
+    private function recordDeliveryFailure(EfacturaUpload $upload, Builder $row, Builder $pending, \Throwable $e): void
+    {
+        Log::error('EFactura: Upload job failed', ['upload_id' => $upload->id, 'exception' => $e::class, 'error' => $e->getMessage()]);
+        if (!$this->parkUploadingRow($upload, 'Upload job died mid-flight: '.$this->errorText($e), $row)) {
+            $this->retryLater($upload, $pending, false, FailureReason::Transient, $this->errorText($e));
+        }
     }
 
     /**
@@ -1044,9 +1219,26 @@ class UploadService
      */
     public function parkStrandedUploadAsIndeterminate(EfacturaUpload $upload, string $reason, ?string $lease = null): bool
     {
+        $row = $this->observedTransmission($upload)
+            ->when($lease !== null, fn (Builder $row) => $row->where('next_poll_at', $lease));
+
+        return $this->parkUploadingRow($upload, $reason, $row);
+    }
+
+    /** @return Builder<EfacturaUpload> */
+    private function observedTransmission(EfacturaUpload $upload): Builder
+    {
+        return EfacturaUpload::whereKey($upload->getKey())
+            ->where('transmission_attempt_id', $upload->transmission_attempt_id)
+            ->where('xml_disk', $upload->xml_disk)->where('xml_path', $upload->xml_path);
+    }
+
+    private function parkUploadingRow(EfacturaUpload $upload, string $reason, Builder $row): bool
+    {
         $data = [
             'status' => UploadStatus::Failed,
             'failure_reason' => FailureReason::Indeterminate,
+            'failure_outcome_id' => (string) Str::uuid(),
             'errors' => [
                 $reason,
                 'It is UNKNOWN whether ANAF received this document. It will NOT be '
@@ -1056,10 +1248,8 @@ class UploadService
             'processed_at' => now(),
         ];
 
-        $parked = EfacturaUpload::where('id', $upload->id)
-            ->where('status', UploadStatus::Uploading)
-            ->when($lease !== null, fn (Builder $row) => $row->where('next_poll_at', $lease))
-            ->update($data) > 0 || $this->holds($upload, $data);
+        $parked = $row->whereNull('conflicting_upload_index')->where('status', UploadStatus::Uploading)->update($data) > 0
+            || $this->holds($upload, $data);
 
         if (!$parked) {
             return false;
@@ -1071,7 +1261,7 @@ class UploadService
         ]);
 
         $upload->forceFill($data)->syncOriginalAttributes(array_keys($data));
-        rescue(fn () => event(new InvoiceFailed($upload, $data['errors'])));
+        $upload->getConnection()->afterCommit(fn () => rescue(fn () => event(new InvoiceFailed($upload, $data['errors']))));
 
         return true;
     }
@@ -1083,8 +1273,9 @@ class UploadService
      */
     public function awaitingReconciliation(): Collection
     {
-        return EfacturaUpload::where('status', UploadStatus::Failed)
-            ->where('failure_reason', FailureReason::Indeterminate)
+        return EfacturaUpload::where(fn (Builder $pending) => $pending->where('status', UploadStatus::Failed)
+            ->where('failure_reason', FailureReason::Indeterminate))
+            ->orWhereNotNull('conflicting_upload_index')->orWhereNotNull('earlier_upload_index')
             ->with('token')
             ->oldest()
             ->get();
@@ -1104,6 +1295,19 @@ class UploadService
      */
     public function resolveIndeterminateAsFiled(EfacturaUpload $upload, string $uploadIndex): bool
     {
+        $attempt = $upload->parkedAttemptId();
+
+        return $this->linkFiledIndex($upload, $uploadIndex, $this->parkedAttemptQuery($upload, $attempt ?? ''));
+    }
+
+    /** Link a verified ANAF index only while the reviewed parked outcome still holds. */
+    public function resolveParkedAsFiled(EfacturaUpload $upload, string $attemptId, string $uploadIndex): bool
+    {
+        return $this->linkFiledIndex($upload, $uploadIndex, $this->parkedAttemptQuery($upload, $attemptId));
+    }
+
+    private function linkFiledIndex(EfacturaUpload $upload, string $uploadIndex, Builder $parked): bool
+    {
         $uploadIndex = trim($uploadIndex);
 
         if (preg_match(self::UPLOAD_INDEX_PATTERN, $uploadIndex) !== 1) {
@@ -1115,6 +1319,10 @@ class UploadService
             'failure_reason' => null,
             'errors' => null,
             'upload_index' => $uploadIndex,
+            'upload_index_origin' => EfacturaUpload::INDEX_LINKED,
+            'conflicting_upload_index' => null,
+            'dispatch_id' => null,
+            'preparation_owner' => null,
             'uploaded_at' => now(),
             'processed_at' => null,
             'status_failures' => 0,
@@ -1123,26 +1331,13 @@ class UploadService
             // next status check records the download id for this index.
             'download_id' => null,
             'response_path' => null,
+            'response_disk' => null,
             'response_verification' => null,
             'response_attempts' => 0,
             'response_failed_at' => null,
         ];
 
-        // Laravel re-runs a write whose connection failed after its commit; the re-run matches nothing.
-        $resolved = $this->indeterminateQuery($upload)->update($data) > 0 || $this->holds($upload, $data);
-
-        if ($resolved) {
-            Log::info('EFactura: Indeterminate upload reconciled as filed at ANAF', [
-                'upload_id' => $upload->id,
-                'upload_index' => $uploadIndex,
-            ]);
-
-            // The same transition markUploadAsProcessing() announces for an index ANAF assigned.
-            $upload->forceFill($data)->syncOriginalAttributes(array_keys($data));
-            rescue(fn () => event(new InvoiceUploaded($upload)));
-        }
-
-        return $resolved;
+        return $this->references->assign($upload, $parked, $uploadIndex, $data, receipt: false);
     }
 
     /**
@@ -1167,33 +1362,21 @@ class UploadService
      */
     public function resolveIndeterminateAsNotFiled(EfacturaUpload $upload, bool $despiteIndex = false): bool
     {
-        $indexed = $this->indeterminateQuery($upload)->whereNotNull('upload_index')->value('upload_index');
-
+        $attempt = $upload->parkedAttemptId();
+        if ($attempt === null) {
+            return false;
+        }
+        $indexed = $upload->observedUploadIndex();
+        $guard = $this->parkedAttemptQuery($upload, $attempt)->where('upload_index', $upload->upload_index);
         if ($indexed !== null && !$despiteIndex) {
-            throw new \InvalidArgumentException(
-                "Upload {$upload->id} has ANAF upload index {$indexed}: ANAF decides its outcome under that index, "
-                    .'so it cannot be resolved as not filed.'
-            );
+            if (!(clone $guard)->useWritePdo()->exists()) {
+                return false;
+            }
+            throw new \InvalidArgumentException("Upload {$upload->id} has ANAF upload index {$indexed}: ANAF decides its outcome under that index, so it cannot be resolved as not filed.");
         }
 
-        // Guarded on the index just read, so the note names the index that was cleared.
-        $resolved = $this->indeterminateQuery($upload)->where('upload_index', $indexed)->update([
-            'status' => UploadStatus::Pending,
-            'failure_reason' => null,
-            'errors' => $indexed === null ? null : [
-                "Resolved as not filed by an operator who checked SPV under ANAF upload index {$indexed}.",
-            ],
-            'processed_at' => null,
-            'upload_index' => null,
-            'uploaded_at' => null,
-            'download_id' => null,
-            'response_path' => null,
-            'response_verification' => null,
-            'response_attempts' => 0,
-            'response_failed_at' => null,
-            'status_failures' => 0,
-            'next_poll_at' => null,
-        ]) > 0;
+        $note = $indexed === null ? null : "Resolved as not filed by an operator who checked SPV under ANAF upload index {$indexed}.";
+        $resolved = $this->returnParkedToPending($upload, $guard, $note, 'absent');
 
         if ($resolved && $indexed !== null) {
             Log::warning('EFactura: Indexed indeterminate upload reconciled as not filed on the operator\'s word, re-queued', [
@@ -1210,13 +1393,102 @@ class UploadService
     }
 
     /**
+     * An operator accepts a possible duplicate filing. The caller authorizes the operator,
+     * records the decision and snapshots the old XML/response references before this reset.
+     */
+    public function acceptIndeterminateResend(EfacturaUpload $upload, string $attemptId): bool
+    {
+        $parked = $this->parkedAttemptQuery($upload, $attemptId)
+            ->where(fn (Builder $origin) => $origin->whereNull('upload_index_origin')
+                ->orWhere('upload_index_origin', EfacturaUpload::INDEX_RECEIPT));
+        $prior = (clone $parked)->useWritePdo()->first(['upload_index', 'conflicting_upload_index', 'xml_disk', 'xml_path', 'response_disk', 'response_path']);
+        if (!$prior) {
+            return false;
+        }
+
+        $note = 'ANAF receipt remains unknown. An operator accepted the risk of a duplicate filing and authorized resubmission.';
+        if (($index = $prior->observedUploadIndex()) !== null) {
+            $note .= " Previous ANAF upload index: {$index}.";
+        }
+        if (!$this->returnParkedToPending($upload, $parked, $note, 'resend')) {
+            return false;
+        }
+
+        $upload->getConnection()->afterCommit(static fn () => Log::warning('EFactura: Operator accepted the risk of resending an indeterminate upload', [
+            'upload_id' => $upload->getKey(),
+            'parked_attempt' => $attemptId,
+            'previous_index' => $prior->observedUploadIndex(),
+            'previous_xml_disk' => $prior->xml_disk,
+            'previous_response_disk' => $prior->response_disk,
+            'previous_xml_path' => $prior->xml_path,
+            'previous_response_path' => $prior->response_path,
+        ]));
+
+        return true;
+    }
+
+    /** @param Builder<EfacturaUpload> $parked */
+    private function returnParkedToPending(EfacturaUpload $upload, Builder $parked, ?string $note, string $kind): bool
+    {
+        return $upload->getConnection()->transaction(function () use ($upload, $parked, $note, $kind) {
+            $grant = EfacturaToken::whereKey($upload->efactura_token_id)->lockForUpdate()->first(['id', 'cui']);
+            if ($grant === null) {
+                return false;
+            }
+            $row = (clone $parked)->where('efactura_token_id', $grant->id)->lockForUpdate()->first();
+            if ($row === null) {
+                return false;
+            }
+            $this->references->retain($row, $kind, $grant->cui);
+
+            return $parked->update([
+                'status' => UploadStatus::Pending,
+                'failure_reason' => null,
+                'errors' => $note === null ? null : [$note],
+                'upload_index_origin' => null,
+                'conflicting_upload_index' => null,
+                'processed_at' => null,
+                'upload_index' => null,
+                'uploaded_at' => null,
+                'xml_disk' => null,
+                'xml_path' => null,
+                'download_id' => null,
+                'response_path' => null,
+                'response_disk' => null,
+                'response_verification' => null,
+                'response_attempts' => 0,
+                'response_failed_at' => null,
+                'status_failures' => 0,
+                'dispatch_id' => null,
+                'preparation_owner' => null,
+                'next_poll_at' => null,
+            ]) > 0;
+        });
+    }
+
+    /** @return Builder<EfacturaUpload> */
+    private function parkedAttemptQuery(EfacturaUpload $upload, string $attemptId): Builder
+    {
+        $parked = $this->indeterminateQuery($upload);
+        if ($attemptId === 'legacy-'.$upload->getKey()) {
+            return $parked->whereNull('failure_outcome_id');
+        }
+
+        return Str::isUuid($attemptId)
+            ? $parked->where('failure_outcome_id', $attemptId)
+            : $parked->whereRaw('1 = 0');
+    }
+
+    /**
      * Guard shared by both resolutions: only ever act on a row that is still parked
      * as indeterminate, so a concurrent sweep or a stale operator decision cannot
      * overwrite a real outcome.
      */
+    /** @return Builder<EfacturaUpload> */
     private function indeterminateQuery(EfacturaUpload $upload): Builder
     {
         return EfacturaUpload::where('id', $upload->id)
+            ->whereNull('conflicting_upload_index')->whereNull('earlier_upload_index')
             ->where('status', UploadStatus::Failed)
             ->where('failure_reason', FailureReason::Indeterminate);
     }
@@ -1234,17 +1506,22 @@ class UploadService
         $cutoff = now()->subMinutes($staleAfterMinutes);
 
         $swept = 0;
+        foreach (EfacturaUpload::awaitingDispatch()->whereNotNull('preparation_owner')->lazyById() as $upload) {
+            $this->recoverExpiredPreparation($upload);
+        }
 
         // lazyById, not each(): each() pages by OFFSET, and every parked row leaves the
         // scope, so the next page would skip as many rows as this one parked.
-        $stale = EfacturaUpload::where('status', UploadStatus::Uploading)
+        $stale = EfacturaUpload::whereNull('conflicting_upload_index')->where('status', UploadStatus::Uploading)
             ->where('updated_at', '<', $cutoff);
 
         foreach ($stale->lazyById() as $upload) {
-            $parked = $this->parkStrandedUploadAsIndeterminate(
+            $parked = $this->parkUploadingRow(
                 $upload,
                 "Upload was stuck in the uploading state for over {$staleAfterMinutes} minutes; "
                     .'its worker died without reporting a failure.',
+                $this->observedTransmission($upload)
+                    ->where('updated_at', $upload->getRawOriginal('updated_at'))->where('updated_at', '<', $cutoff),
             );
 
             if ($parked) {
@@ -1258,11 +1535,9 @@ class UploadService
     /**
      * Queue a ProcessSingleUpload for each of this grant's uploads that is due.
      *
-     * Each row is first leased: its next_poll_at becomes now + LEASE_SECONDS in a guarded
-     * write, and only the dispatch whose write landed queues a job, carrying the lease. A
-     * second dispatcher (the next tick, another server) finds the row not due, and a job
-     * whose lease the row no longer holds does nothing. A job that never runs gives the row
-     * back when its lease ends.
+     * A pending dispatch keeps its identity until a delivery starts and owns preparation.
+     * Republish an unstarted dispatch after five minutes. Recover an expired started
+     * preparation against its owner, independently of the queue reservation.
      *
      * The caller passes a usable grant (TokenService::usableTokens() or usableToken()): a
      * paused one's rows would only be handed back.
@@ -1287,10 +1562,19 @@ class UploadService
                 break;
             }
 
-            $lease = now()->addSeconds(self::LEASE_SECONDS)->toDateTimeString();
+            if ($upload->preparation_owner !== null) {
+                $this->recoverExpiredPreparation($upload);
 
-            if (EfacturaUpload::whereKey($upload->id)->awaitingDispatch()->update(['next_poll_at' => $lease]) > 0) {
-                ProcessSingleUpload::dispatch($upload, $lease);
+                continue;
+            }
+
+            $dispatchId = $upload->dispatch_id ?? (string) Str::uuid();
+            $lease = now()->addSeconds(self::REDISPATCH_SECONDS)->toDateTimeString();
+
+            if (EfacturaUpload::whereKey($upload->id)->awaitingDispatch()
+                ->whereNull('preparation_owner')->where('dispatch_id', $upload->dispatch_id)
+                ->update(['dispatch_id' => $dispatchId, 'next_poll_at' => $lease]) > 0) {
+                ProcessSingleUpload::dispatch($upload, $lease, $dispatchId);
                 $dispatched++;
             }
         }
@@ -1326,7 +1610,7 @@ class UploadService
             Str::ulid(),
         );
 
-        if (!Storage::disk($disk)->put($filename, $xml)) {
+        if (!Storage::disk($disk)->put($filename, $xml, 'private')) {
             throw new \RuntimeException("Could not store the upload XML at {$filename} on disk {$disk}");
         }
 
