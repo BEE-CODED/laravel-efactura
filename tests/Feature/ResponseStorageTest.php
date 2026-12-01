@@ -111,7 +111,12 @@ it('preserves a committed response when its acknowledgement is lost and the uplo
         throw new RuntimeException('Lost the response-recording acknowledgement');
     });
 
-    expect(app(DownloadService::class)->downloadResponse($this->upload))->toBeFalse();
+    try {
+        expect(app(DownloadService::class)->downloadResponse($this->upload))->toBeFalse();
+    } finally {
+        Event::forget(TransactionCommitted::class);
+    }
+
     expect($auditPath)->not->toBeNull()
         ->and($this->upload->fresh()->response_path)->toBeNull()
         ->and($this->archives->get($auditPath))->toBe($bytes);
