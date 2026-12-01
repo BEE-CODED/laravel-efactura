@@ -553,7 +553,9 @@ describe('the create/constraint race inside a caller transaction', function () {
                 ->and($this->invoice->fresh()->number)->toBe('INV-POST-RACE');
         });
     });
+});
 
+describe('MariaDB repeatable-read admission', function () {
     it('reuses a newly committed pending upload under an older admission snapshot', function (bool $changeIssuer, int $attempts, bool $b2c) {
         if (DB::connection()->getDriverName() !== 'mariadb') {
             $this->markTestSkipped('Exercises MariaDB repeatable-read recovery after a committed competing admission.');
