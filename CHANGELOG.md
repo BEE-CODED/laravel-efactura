@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Entries start at 4.0.0. To
 upgrade from 2.x, follow the v3.1.1 README first.
 
+## [5.0.0] - 2026-12-28
+
+### Upgrading from 4.2.0
+
+The wrapper now requires `bee-coded/laravel-efactura-sdk` `^5.0`. Update any direct SDK
+constraint in your application alongside the wrapper. No migrations or settings changes are required.
+
+If you call `validateXml()` on the SDK client, skip that call in sandbox or handle
+`BeeCoded\EFacturaSdk\Exceptions\ValidationException`. In sandbox the method throws immediately,
+before it checks the XML or sends a request, even when you configure a custom validation endpoint.
+Production validation, XML-to-PDF conversion and other SDK services are unchanged.
+
+The wrapper's upload and download workflows are unchanged. The bundled MCP server reports version 5.0.0.
+
 ## [4.2.0] - 2026-12-01
 
 ### Upgrading from 4.1.0

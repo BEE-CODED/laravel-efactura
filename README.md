@@ -2,6 +2,16 @@
 
 A Laravel package that wraps [bee-coded/laravel-efactura-sdk](https://packagist.org/packages/bee-coded/laravel-efactura-sdk) to provide token storage, job scheduling, and easy model integration for Romanian e-Factura (ANAF SPV) compliance.
 
+## Upgrading to v5.0
+
+Version 5 requires `bee-coded/laravel-efactura-sdk` `^5.0`. If your application requires the SDK
+directly, update both Composer constraints together. See the [5.0.0 upgrade notes](CHANGELOG.md#500---2026-12-28).
+
+The SDK's `validateXml()` is available only in production. In sandbox it immediately throws
+`BeeCoded\EFacturaSdk\Exceptions\ValidationException`, even with a custom validation endpoint.
+Skip this call in sandbox or handle the exception. XML-to-PDF conversion and other SDK calls
+are independent. Upgrading from 4.2.0 requires no migrations or configuration changes.
+
 ## Upgrading to v4.2
 
 Follow the [4.2.0 upgrade notes](CHANGELOG.md#420---2026-12-01) for migrations and private storage.
@@ -21,7 +31,7 @@ From 2.x, follow the v3.1.1 README first.
 
 - PHP 8.4+
 - Laravel 12 (laravel/framework 12.27.1 or later) or Laravel 13
-- `bee-coded/laravel-efactura-sdk` ^4.0.1 (installed automatically)
+- `bee-coded/laravel-efactura-sdk` ^5.0 (installed automatically)
 - ANAF SPV OAuth credentials
 - A database: SQLite, PostgreSQL or MariaDB (all tested in CI). MySQL 8 is expected to work but is
   not tested in CI.
@@ -420,11 +430,12 @@ use BeeCoded\EFacturaSdk\Enums\MessageFilter;
 
 $client = EFactura::client('12345678'); // CUI
 
-// Validate XML
-$result = $client->validateXml($xml, DocumentStandardType::FACT1);
-
-// Convert to PDF
-$pdf = $client->convertXmlToPdf($xml, DocumentStandardType::FACT1);
+// Validation requires production mode. PDF conversion independently defaults
+// to a production URL, so this example also skips it in sandbox.
+if (! config('efactura-sdk.sandbox', true)) {
+    $result = $client->validateXml($xml, DocumentStandardType::FACT1);
+    $pdf = $client->convertXmlToPdf($xml, DocumentStandardType::FACT1);
+}
 
 // Get messages — requires a ListMessagesParamsData
 $messages = $client->getMessages(new ListMessagesParamsData(
@@ -1310,7 +1321,8 @@ is their CNP, so set log retention and access accordingly.
 
 ## Testing
 
-For testing, use the SDK's sandbox mode:
+Use the SDK's sandbox mode for testing. Calling `validateXml()` in this mode throws
+`ValidationException` before the SDK sends a validation request, even with a custom endpoint.
 
 ```env
 EFACTURA_SANDBOX=true

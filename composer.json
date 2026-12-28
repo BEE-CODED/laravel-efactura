@@ -13,7 +13,7 @@
     ],
     "require": {
         "php": "^8.4",
-        "bee-coded/laravel-efactura-sdk": "^4.0.1",
+        "bee-coded/laravel-efactura-sdk": "^5.0",
         "laravel/framework": "^12.27.1|^13.0"
     },
     "require-dev": {

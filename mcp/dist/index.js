@@ -21023,11 +21023,11 @@ function section(slug) {
   if (found) return text(found.text);
   return text(`Unknown topic "${slug}". Valid topics: changelog, ${sections.map((s) => s.slug).join(", ")}`, true);
 }
-var server = new McpServer({ name: "efactura", version: "4.2.0" });
+var server = new McpServer({ name: "efactura", version: "5.0.0" });
 server.registerTool(
   "get-wrapper-docs",
   {
-    description: "Read a section of the Laravel e-Factura wrapper README by its heading slug (for example 'oauth-flow' or 'status-check-outcomes'), or 'changelog' for CHANGELOG.md, which lists every 4.0 change and is the upgrade guide. An unknown topic returns the list of valid topics.",
+    description: "Read a section of the Laravel e-Factura wrapper README by its heading slug (for example 'oauth-flow' or 'status-check-outcomes'), or 'changelog' for release notes and upgrade instructions. An unknown topic returns the list of valid topics.",
     inputSchema: { topic: external_exports.string().describe("README heading slug, or 'changelog'") }
   },
   async ({ topic }) => topic === "changelog" ? text(read("CHANGELOG.md")) : section(topic)
