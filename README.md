@@ -2,15 +2,17 @@
 
 A Laravel package that wraps [bee-coded/laravel-efactura-sdk](https://packagist.org/packages/bee-coded/laravel-efactura-sdk) to provide token storage, job scheduling, and easy model integration for Romanian e-Factura (ANAF SPV) compliance.
 
-## Upgrading to v5.0
+## Upgrading to v5.0.1
 
-Version 5 requires `bee-coded/laravel-efactura-sdk` `^5.0`. If your application requires the SDK
-directly, update both Composer constraints together. See the [5.0.0 upgrade notes](CHANGELOG.md#500---2026-12-28).
+**Version 5.0.0 was withdrawn.** It still allowed sandbox requests to send documents to
+production services. Use `^5.0.1` for the wrapper and for `bee-coded/laravel-efactura-sdk` if
+you require it directly. No new migrations are needed from 4.2.0. See the
+[5.0.1 upgrade notes](CHANGELOG.md#501---2026-12-28).
 
-The SDK's `validateXml()` is available only in production. In sandbox it immediately throws
-`BeeCoded\EFacturaSdk\Exceptions\ValidationException`, even with a custom validation endpoint.
-Skip this call in sandbox or handle the exception. XML-to-PDF conversion and other SDK calls
-are independent. Upgrading from 4.2.0 requires no migrations or configuration changes.
+Sandbox blocks standalone XML validation, PDF conversion and remote signature verification
+by default. Opting in sends actual document contents to live ANAF services.
+Check any endpoint overrides against the [sandbox rules](#testing). **OAuth and company lookups
+still use real, shared ANAF services.**
 
 ## Upgrading to v4.2
 
@@ -31,7 +33,7 @@ From 2.x, follow the v3.1.1 README first.
 
 - PHP 8.4+
 - Laravel 12 (laravel/framework 12.27.1 or later) or Laravel 13
-- `bee-coded/laravel-efactura-sdk` ^5.0 (installed automatically)
+- `bee-coded/laravel-efactura-sdk` ^5.0.1 (installed automatically)
 - ANAF SPV OAuth credentials
 - A database: SQLite, PostgreSQL or MariaDB (all tested in CI). MySQL 8 is expected to work but is
   not tested in CI.
@@ -430,9 +432,8 @@ use BeeCoded\EFacturaSdk\Enums\MessageFilter;
 
 $client = EFactura::client('12345678'); // CUI
 
-// Validation requires production mode. PDF conversion independently defaults
-// to a production URL, so this example also skips it in sandbox.
-if (! config('efactura-sdk.sandbox', true)) {
+// This example keeps live document services off for test filings.
+if (config('efactura-sdk.sandbox', true) === false) {
     $result = $client->validateXml($xml, DocumentStandardType::FACT1);
     $pdf = $client->convertXmlToPdf($xml, DocumentStandardType::FACT1);
 }
@@ -672,7 +673,14 @@ migration (`000004`) never reached throws `DecryptException` when it is read.
 
 ## Token Refresh and Bookkeeping
 
-Every ANAF call the package makes goes through `TokenService::executeWithClient()`:
+The wrapper uses `TokenService::executeWithClient()` for uploads, status checks, downloads and
+message lists. It checks the filing URL before refreshing a grant. In sandbox, an invalid test
+URL raises `RequestNotSentException` and leaves the upload pending without counting an attempt.
+Correct the URL before retrying. If the filing URL changes during refresh, the wrapper keeps
+the newly issued credentials and leaves the upload pending. Keep the environment stable
+throughout an operation.
+
+With a valid filing URL, the wrapper handles the token as follows.
 
 0. **A deactivated token is refused** with a `RuntimeException` ("Token for CUI … has been
    deactivated") before anything is sent. **A paused grant is refused too:** the call throws a
@@ -1321,12 +1329,36 @@ is their CNP, so set log retention and access accordingly.
 
 ## Testing
 
-Use the SDK's sandbox mode for testing. Calling `validateXml()` in this mode throws
-`ValidationException` before the SDK sends a validation request, even with a custom endpoint.
+Use sandbox mode for test filings.
 
 ```env
 EFACTURA_SANDBOX=true
 ```
+
+| Operation | Sandbox behavior |
+| --- | --- |
+| Standard and B2C uploads, status checks, downloads, regular and paginated message lists | Only the official test API at `https://api.anaf.ro/test/FCTEL/rest` is allowed. |
+| Browser or CLI authorization, code exchange and token refresh | Use the shared ANAF OAuth endpoints on `logincert.anaf.ro`. A refresh can rotate real credentials. Your callback URI still applies. |
+| Single and batch CUI lookup | Use ANAF's shared v9 registry at `https://webservicesp.anaf.ro/api/PlatitorTvaRest/v9/tva`. |
+| `validateXml()`, `convertXmlToPdf()` with or without validation, and `verifySignature()` | By default the SDK throws `BeeCoded\EFacturaSdk\Exceptions\ValidationException` before inspecting the document, using quota, refreshing a token or sending a request. |
+
+In sandbox the SDK refuses HTTP redirects and middleware rewrites of the method, URL or
+Host header. An invalid OAuth endpoint raises
+`AuthenticationException` with code 0. An invalid registry URL raises `ValidationException`
+on the SDK client. Keep the official endpoints and intercept HTTP in automated tests.
+
+**Optional live document services.** Leave `EFACTURA_ALLOW_LIVE_DOCUMENT_SERVICES_IN_SANDBOX`
+unset unless you intend to send invoice XML and, for signature verification, the signature
+file to live ANAF services. For a deliberate test with synthetic documents, keep
+`EFACTURA_SANDBOX=true` and set `EFACTURA_ALLOW_LIVE_DOCUMENT_SERVICES_IN_SANDBOX=true`.
+Only boolean `true` in `efactura-sdk.allow_live_document_services_in_sandbox` enables all
+three services. Each operation requires its exact official URL on `webservicesp.anaf.ro`
+or its authenticated `api.anaf.ro` equivalent. Other hosts and paths remain blocked.
+Filing stays on the test API and redirects stay disabled. Remove the opt-in after testing.
+Rebuild cached configuration and reload long-running workers after changes.
+
+If you supply a custom callback to `TokenService::executeWithClient()`, skip disabled services
+**before** calling the wrapper. It can refresh an expiring grant before your callback runs.
 
 ## Troubleshooting
 

@@ -543,6 +543,63 @@ describe('the atomic claim', function () {
  * alike. It is not the upload's fault, so it is never counted, and the row waits in Pending.
  */
 describe('a grant that cannot be used', function () {
+    it('never switches a pending sandbox upload to production during grant refresh', function () {
+        $this->token->update(['expires_at' => now()->addSeconds(60)]);
+        Http::fake([
+            'https://logincert.anaf.ro/anaf-oauth2/v1/token' => function () {
+                config(['efactura-sdk.sandbox' => false]);
+
+                return Http::response([
+                    'access_token' => 'NEW_ACCESS',
+                    'refresh_token' => 'NEW_REFRESH',
+                    'expires_in' => 3600,
+                    'token_type' => 'Bearer',
+                ]);
+            },
+            '*' => Http::response('<header ExecutionStatus="0" index_incarcare="5001130257"/>'),
+        ]);
+
+        $upload = $this->uploadService->queueUpload($this->invoice);
+        $this->uploadService->processUpload($upload);
+
+        Http::assertSentCount(1);
+        Http::assertNotSent(fn ($request) => str_contains($request->url(), '/upload'));
+        expect($upload->fresh())->status->toBe(UploadStatus::Pending)
+            ->upload_index->toBeNull()
+            ->status_failures->toBe(0);
+        expect($this->token->fresh())->refresh_token->toBe('NEW_REFRESH');
+    });
+
+    it('blocks a production filing override in sandbox before refreshing an expiring grant', function () {
+        config(['efactura-sdk.endpoints.api.test' => 'https://api.anaf.ro/prod/FCTEL/rest']);
+        $this->token->update(['expires_at' => now()->addSeconds(60)]);
+        Http::fake([
+            'https://logincert.anaf.ro/anaf-oauth2/v1/token' => Http::response([
+                'access_token' => 'NEW_ACCESS',
+                'refresh_token' => 'NEW_REFRESH',
+                'expires_in' => 3600,
+                'token_type' => 'Bearer',
+            ]),
+            '*' => Http::response('<?xml version="1.0"?><header xmlns="mfp:anaf:dgti:spv:respUploadFisier:v1" ExecutionStatus="0" index_incarcare="5001130257"/>'),
+        ]);
+
+        $upload = $this->uploadService->queueUpload($this->invoice);
+        $this->uploadService->processUpload($upload);
+
+        Http::assertNothingSent();
+        $upload->refresh();
+        expect($upload)->status->toBe(UploadStatus::Pending)
+            ->failure_reason->toBeNull()
+            ->status_failures->toBe(0)
+            ->upload_index->toBeNull()
+            ->xml_path->toBeNull()
+            ->and($upload->errors[0])->toContain('sandbox')
+            ->and(Storage::disk('local')->allFiles())->toBe([]);
+        expect($this->token->fresh())->access_token->toBe('FRESH_ACCESS')
+            ->refresh_token->toBe('FRESH_REFRESH')
+            ->last_used_at->toBeNull();
+    });
+
     it('leaves the upload pending and uncounted, however often it is tried', function (Closure $setup) {
         Event::fake([InvoiceFailed::class, InvoiceRateLimited::class]);
         Http::fake([

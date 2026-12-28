@@ -18,6 +18,7 @@ use BeeCoded\EFacturaSdk\Contracts\AnafAuthenticatorInterface;
 use BeeCoded\EFacturaSdk\Data\Auth\AuthUrlSettingsData;
 use BeeCoded\EFacturaSdk\Data\Auth\OAuthTokensData;
 use BeeCoded\EFacturaSdk\Exceptions\AuthenticationException;
+use BeeCoded\EFacturaSdk\Exceptions\RequestNotSentException;
 use BeeCoded\EFacturaSdk\Exceptions\ValidationException;
 use BeeCoded\EFacturaSdk\Facades\EFacturaSdkAuth;
 use BeeCoded\EFacturaSdk\Services\ApiClients\EFacturaClient;
@@ -419,10 +420,21 @@ class TokenService
      * @throws RefreshCooldownException If the grant is paused (nothing is sent)
      * @throws ValidationException If the token's CUI is not a canonical CUI or CNP
      * @throws AuthenticationException If the refresh itself fails
+     * @throws RequestNotSentException If the sandbox filing URL is invalid
      * @throws \Throwable Whatever the operation throws, unchanged
      */
     public function executeWithClient(EfacturaToken $token, callable $operation): mixed
     {
+        // The wrapper may refresh before the callback enters the SDK. Check its filing URL first.
+        $filingUrl = EFacturaClient::getBaseUrl();
+        $guardedOperation = static function (EFacturaClient $client) use ($operation, $filingUrl) {
+            if ($filingUrl !== EFacturaClient::getBaseUrl()) {
+                throw new RequestNotSentException('The e-Factura filing URL changed during authorization. Check the sandbox setting.');
+            }
+
+            return $operation($client);
+        };
+
         // Only a paused instance is re-read: a re-authorisation mid-run changes the pause key.
         if ($this->refreshCooldownSeconds($token) > 0) {
             $token->refresh();
@@ -437,11 +449,11 @@ class TokenService
 
         // Check if token is expiring soon and needs protected refresh
         if ($token->isExpiringSoon(self::TOKEN_EXPIRY_BUFFER_SECONDS)) {
-            return $this->executeWithRefreshLock($token, $operation);
+            return $this->executeWithRefreshLock($token, $guardedOperation);
         }
 
         // Token is fresh - proceed without lock (parallel processing OK)
-        return $this->executeWithoutLock($token, $operation);
+        return $this->executeWithoutLock($token, $guardedOperation);
     }
 
     /**

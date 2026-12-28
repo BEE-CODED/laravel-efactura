@@ -6,19 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Entries start at 4.0.0. To
 upgrade from 2.x, follow the v3.1.1 README first.
 
-## [5.0.0] - 2026-12-28
+## [5.0.1] - 2026-12-28
 
-### Upgrading from 4.2.0
+### Upgrading from 4.2.0 or the withdrawn 5.0.0
 
-The wrapper now requires `bee-coded/laravel-efactura-sdk` `^5.0`. Update any direct SDK
-constraint in your application alongside the wrapper. No migrations or settings changes are required.
+- Require `^5.0.1` for the wrapper and any direct `bee-coded/laravel-efactura-sdk` dependency.
+  No new migrations are needed. The bundled MCP documentation reader reports 5.0.1.
+- In sandbox, `validateXml()`, both modes of `convertXmlToPdf()` and `verifySignature()`
+  throw the SDK's `ValidationException` by default. Production use is unchanged.
+- `EFACTURA_ALLOW_LIVE_DOCUMENT_SERVICES_IN_SANDBOX=true` allows all three calls to send
+  actual document contents to live ANAF services. Only each operation's official endpoint
+  on `webservicesp.anaf.ro` or its authenticated `api.anaf.ro` equivalent is allowed.
+- Remove custom sandbox endpoints. Filing operations use only ANAF's HTTPS test API. OAuth
+  authorization, code exchange, token refresh and CUI lookup still use the real shared services.
+  The SDK does not follow HTTP redirects in sandbox.
+- The wrapper checks the sandbox filing URL before refreshing an expiring token. A blocked URL
+  at that point leaves the upload pending and uncounted, with the original credentials intact.
+  If the filing URL changes during refresh, the new credentials are saved and the upload
+  stays pending.
 
-If you call `validateXml()` on the SDK client, skip that call in sandbox or handle
-`BeeCoded\EFacturaSdk\Exceptions\ValidationException`. In sandbox the method throws immediately,
-before it checks the XML or sends a request, even when you configure a custom validation endpoint.
-Production validation, XML-to-PDF conversion and other SDK services are unchanged.
+## [5.0.0] - 2026-12-28 (withdrawn)
 
-The wrapper's upload and download workflows are unchanged. The bundled MCP server reports version 5.0.0.
+This version blocked standalone XML validation in sandbox but still allowed production requests
+for PDF conversion, remote signature verification and misconfigured filings. Upgrade to 5.0.1.
 
 ## [4.2.0] - 2026-12-01
 

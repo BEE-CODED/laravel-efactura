@@ -65,14 +65,16 @@ it('keeps a found company until the end of the day', function () {
 });
 
 it('never reads a verdict cached for another lookup URL', function () {
-    $sandbox = 'https://sandbox.anaf.test/api/PlatitorTvaRest/v9/tva';
+    $alternate = 'https://registry.anaf.test/api/PlatitorTvaRest/v9/tva';
     Http::fake([
         AnafDetailsClient::getBaseUrl() => fn () => Http::response(registryFound('34567892')),
-        $sandbox => fn () => Http::response(registryFound('34567892', inactive: true)),
+        $alternate => fn () => Http::response(registryFound('34567892', inactive: true)),
     ]);
 
+    // Custom registry URLs require production mode. Keep the mode fixed across both faked requests.
+    config(['efactura-sdk.sandbox' => false]);
     expect($this->lookup->resolve('34567892')->active)->toBeTrue();
-    config(['efactura-sdk.endpoints.company_lookup' => $sandbox]);
+    config(['efactura-sdk.endpoints.company_lookup' => $alternate]);
 
     expect($this->lookup->cachedRead('34567892'))->toBeNull()
         ->and($this->lookup->resolve('34567892')->active)->toBeFalse();
